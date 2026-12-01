@@ -15,17 +15,17 @@
 
 from __future__ import annotations
 
+import functools
 import threading
-from collections import defaultdict
 from typing import Any, Callable, Optional
 
 from .errors import (
     ConflictError,
-    HandoverError,
     NotFoundError,
     StateError,
     ValidationError,
 )
+from .finance import FinanceLedger, require_positive_cents
 from .models import (
     Car,
     Custody,
@@ -42,15 +42,39 @@ from .models import (
     new_id,
     now_ts,
 )
+from .persistence import JsonFileStore
 from .receipts import MockReceiptGateway
 
 
-class HandoverService:
-    """线程安全的内存实现；所有公开方法都在同一把重入锁内执行。"""
+def _persisted(fn: Callable) -> Callable:
+    """写操作装饰器：在同一把锁内执行并在成功后落盘快照。
 
-    def __init__(self, clock: Callable[[], float] = now_ts) -> None:
+    异常时不持久化（状态未提交）；快照在锁内序列化，保证多线程下一致。
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self: "HandoverService", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            result = fn(self, *args, **kwargs)
+            self._persist()
+            return result
+
+    return wrapper
+
+
+class HandoverService:
+    """线程安全的实现；所有公开方法都在同一把重入锁内执行。
+
+    默认内存运行；传入 ``store``（如 :class:`JsonFileStore`）后，
+    每次成功写操作都会落盘快照，进程重启后自动恢复全部货运与结算状态。
+    """
+
+    def __init__(self, clock: Callable[[], float] = now_ts,
+                 store: Optional[JsonFileStore] = None,
+                 currency: str = "CNY") -> None:
         self._lock = threading.RLock()
         self._clock = clock
+        self._store = store
         self.cars: dict[str, Car] = {}
         self.drivers: dict[str, Driver] = {}
         self.stations: dict[str, Station] = {}
@@ -61,6 +85,12 @@ class HandoverService:
         # report_id -> 首次受理时的响应（离线补传幂等的事实依据）
         self._accepted_reports: dict[str, dict[str, Any]] = {}
         self.receipts = MockReceiptGateway()
+        # 货运财务台账（承运方/应付/调减/结算批次/模拟打款端）
+        self.finance = FinanceLedger(clock=self._clock, currency=currency)
+        if self._store is not None:
+            snapshot = self._store.load()
+            if snapshot is not None:
+                self._restore(snapshot)
 
     # ------------------------------------------------------------------ helpers
 
@@ -120,8 +150,49 @@ class HandoverService:
     def _store_report(self, report_id: str, response: dict[str, Any]) -> None:
         self._accepted_reports[report_id] = response
 
+    # ------------------------------------------------------------ 持久化
+
+    def _persist(self) -> None:
+        """把完整状态落盘（仅配置了 store 时）。调用方须持有锁。"""
+        if self._store is None:
+            return
+        self._store.save(self._snapshot())
+
+    def _snapshot(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "cars": [c.to_dict() for c in self.cars.values()],
+            "drivers": [d.to_dict() for d in self.drivers.values()],
+            "stations": [s.to_dict() for s in self.stations.values()],
+            "waybills": [w.to_dict() for w in self.waybills.values()],
+            "pieces": [p.to_dict() for p in self.pieces.values()],
+            "docs": [d.to_dict() for d in self.docs.values()],
+            "events": [e.to_dict() for e in self.events],
+            "accepted_reports": self._accepted_reports,
+            "receipts": self.receipts.snapshot(),
+            "finance": self.finance.snapshot(),
+        }
+
+    def _restore(self, data: dict[str, Any]) -> None:
+        self.cars = {c["id"]: Car.from_dict(c) for c in data.get("cars", [])}
+        self.drivers = {d["id"]: Driver.from_dict(d)
+                        for d in data.get("drivers", [])}
+        self.stations = {s["id"]: Station.from_dict(s)
+                         for s in data.get("stations", [])}
+        self.waybills = {w["id"]: Waybill.from_dict(w)
+                         for w in data.get("waybills", [])}
+        self.pieces = {p["id"]: Piece.from_dict(p)
+                       for p in data.get("pieces", [])}
+        self.docs = {d["id"]: HandoverDoc.from_dict(d)
+                     for d in data.get("docs", [])}
+        self.events = [CustodyEvent.from_dict(e) for e in data.get("events", [])]
+        self._accepted_reports = dict(data.get("accepted_reports", {}))
+        self.receipts.restore(data.get("receipts", {}))
+        self.finance.restore(data.get("finance", {}))
+
     # ------------------------------------------------------------ 主数据登记
 
+    @_persisted
     def register_car(self, code: str, car_id: Optional[str] = None) -> Car:
         with self._lock:
             car_id = car_id or new_id("car")
@@ -131,6 +202,7 @@ class HandoverService:
             self.cars[car.id] = car
             return car
 
+    @_persisted
     def register_station(self, code: str, station_id: Optional[str] = None) -> Station:
         with self._lock:
             station_id = station_id or new_id("st")
@@ -140,6 +212,7 @@ class HandoverService:
             self.stations[station.id] = station
             return station
 
+    @_persisted
     def register_driver(self, name: str, car_id: Optional[str] = None,
                         driver_id: Optional[str] = None) -> Driver:
         with self._lock:
@@ -158,6 +231,7 @@ class HandoverService:
             driver.car_id = car_id
             return driver
 
+    @_persisted
     def register_waybill(self, code: str, origin_station_id: str,
                          destination_station_id: str,
                          waybill_id: Optional[str] = None) -> Waybill:
@@ -175,6 +249,7 @@ class HandoverService:
             self.waybills[waybill.id] = waybill
             return waybill
 
+    @_persisted
     def register_piece(self, waybill_id: str, seal_no: str, car_id: str,
                        piece_id: Optional[str] = None) -> Piece:
         """登记带封签货件，初始在始发车上。"""
@@ -203,6 +278,7 @@ class HandoverService:
 
     # ------------------------------------------------------------ 交接单管理
 
+    @_persisted
     def create_handover_doc(self, station_id: str, to_car_id: str, piece_ids: list[str],
                             from_car_id: Optional[str] = None,
                             doc_no: Optional[str] = None) -> HandoverDoc:
@@ -278,6 +354,7 @@ class HandoverService:
             self.docs[doc.id] = doc
             return doc
 
+    @_persisted
     def pickup_doc(self, doc_id: str, driver_id: str) -> HandoverDoc:
         """司机从站端领取交接单。"""
         with self._lock:
@@ -294,6 +371,7 @@ class HandoverService:
     #      此时尚未修改任何状态/回执/事件，保证批量原子性；
     #   2) 提交阶段统一落库、签发模拟回执并追加责任事件。
 
+    @_persisted
     def report_unloaded(self, doc_id: str, driver_id: str, piece_ids: list[str],
                         report_id: str) -> dict[str, Any]:
         """旧车报告货件实际卸下到站端。批量原子，逐件幂等。"""
@@ -375,6 +453,7 @@ class HandoverService:
             self._maybe_complete(doc)
             return response
 
+    @_persisted
     def report_loaded(self, doc_id: str, driver_id: str, piece_ids: list[str],
                       report_id: str) -> dict[str, Any]:
         """新车司机确认货件装入。批量原子，逐件幂等。"""
@@ -448,6 +527,7 @@ class HandoverService:
             self._maybe_complete(doc)
             return response
 
+    @_persisted
     def report_delivered(self, driver_id: str, piece_ids: list[str],
                          report_id: str, station_id: Optional[str] = None) -> dict[str, Any]:
         """司机报告货件已到目的站并完成最终交付。交付为终态，不可冲销。"""
@@ -500,10 +580,23 @@ class HandoverService:
                         details={"piece_id": pid,
                                  "destination_station_id": waybill.destination_station_id},
                     )
+                if piece.agreed_freight is not None:
+                    # 有约定运费的货件按交付时实际载车登记的承运方计费；
+                    # 载车未登记承运方则拒绝该次交付（整批原子回滚）
+                    car = self.cars.get(driver.car_id)
+                    if car is None or car.carrier_id is None:
+                        raise StateError(
+                            f"货件 {pid} 已登记约定运费，但载车 {driver.car_id} "
+                            f"未登记承运方，拒绝本次交付",
+                            code="CAR_NO_CARRIER",
+                            details={"piece_id": pid, "car_id": driver.car_id},
+                        )
+                    self.finance.require_carrier(car.carrier_id)
                 plan.append(("change", pid, waybill.destination_station_id))
 
             # ---- 提交阶段 ----
             results: list[dict[str, Any]] = []
+            charge_pids: list[str] = []  # 本次实际交付且需计费的件
             for kind, pid, payload in plan:
                 if kind == "idempotent":
                     results.append(payload)
@@ -524,12 +617,33 @@ class HandoverService:
                     station_id=destination_station_id, car_id=driver.car_id,
                     detail={"receipt_no": receipt.receipt_no},
                 )
+                if piece.agreed_freight is not None:
+                    charge_pids.append(pid)
                 results.append({"piece_id": pid, "status": Custody.DELIVERED.value,
                                 "receipt": receipt.to_dict()})
+            # 最终交付后才产生应付：按交付时载车登记的承运方计费，每件最多一笔；
+            # 同次交付内按货件 ID 排序分配计费序号（结算抵扣顺序的依据）
+            charged: dict[str, Any] = {}
+            for pid in sorted(charge_pids):
+                piece = self.pieces[pid]
+                car = self.cars[driver.car_id]
+                payable = self.finance.create_payable(
+                    piece_id=pid, carrier_id=car.carrier_id,
+                    amount=piece.agreed_freight, report_id=report_id)
+                charged[pid] = payable
+            for line in results:
+                payable = charged.get(line["piece_id"])
+                if payable is not None:
+                    line["payable"] = {
+                        "carrier_id": payable.carrier_id,
+                        "agreed_amount": payable.agreed_amount,
+                        "currency": payable.currency,
+                    }
             response = {"report_id": report_id, "action": "deliver", "results": results}
             self._store_report(report_id, response)
             return response
 
+    @_persisted
     def cancel_doc(self, doc_id: str, reason: Optional[str] = None) -> HandoverDoc:
         """取消交接单（允许只完成部分）。
 
@@ -639,6 +753,109 @@ class HandoverService:
     def get_doc(self, doc_id: str) -> HandoverDoc:
         with self._lock:
             return self._get_doc(doc_id)
+
+    # ------------------------------------------------------------ 货运财务
+    #
+    # 薄封装：业务规则都在 FinanceLedger / MockPaymentGateway 内，
+    # 这里负责实体存在性校验、加锁与持久化。
+
+    @_persisted
+    def register_carrier(self, code: str, name: Optional[str] = None,
+                         carrier_id: Optional[str] = None):
+        """登记承运方。"""
+        return self.finance.register_carrier(code, name, carrier_id)
+
+    def carrier_summary(self, carrier_id: str) -> dict[str, Any]:
+        """承运方汇总：未付/多付总额与未决批次。"""
+        with self._lock:
+            return self.finance.carrier_summary(carrier_id)
+
+    @_persisted
+    def assign_car_carrier(self, car_id: str,
+                           carrier_id: Optional[str] = None) -> Car:
+        """交付前为车辆登记承运方（None 解除登记）。"""
+        car = self._get(self.cars, car_id, "car")
+        if carrier_id is not None:
+            self.finance.require_carrier(carrier_id)
+        car.carrier_id = carrier_id
+        return car
+
+    @_persisted
+    def register_freight(self, piece_id: str, amount: Any) -> Piece:
+        """交付前为货件登记约定运费（整数分，单一币种）。"""
+        piece = self._get_piece(piece_id)
+        if piece.custody is Custody.DELIVERED:
+            raise StateError(
+                f"货件 {piece_id} 已完成最终交付，应付已产生，不能再登记约定运费",
+                code="PIECE_ALREADY_DELIVERED",
+                details={"piece_id": piece_id})
+        piece.agreed_freight = require_positive_cents(amount)
+        return piece
+
+    @_persisted
+    def reduce_freight(self, piece_id: str, dispute_no: str,
+                       amount: Any) -> dict[str, Any]:
+        """交付后凭争议处理编号调减该件运费（幂等）。"""
+        self._get_piece(piece_id)
+        return self.finance.reduce_freight(dispute_no, piece_id, amount)
+
+    def piece_payable(self, piece_id: str) -> dict[str, Any]:
+        """单件应付视图：约定金额、调减后运费、已结算、剩余应付/多付。"""
+        with self._lock:
+            self._get_piece(piece_id)
+            return self.finance.payable_view(piece_id)
+
+    def carrier_payables(self, carrier_id: str) -> dict[str, Any]:
+        """承运方全部应付明细（按交付接受顺序）。"""
+        with self._lock:
+            return self.finance.carrier_payables(carrier_id)
+
+    @_persisted
+    def initiate_settlement(self, carrier_id: str,
+                            request_no: str) -> dict[str, Any]:
+        """按承运方发起结算（业务编号幂等）。"""
+        self.finance.require_carrier(carrier_id)
+        return self.finance.initiate_settlement(carrier_id, request_no)
+
+    @_persisted
+    def apply_payment_result(self, batch_id: str,
+                             result: str) -> dict[str, Any]:
+        """模拟打款结果送达（回调通道）。"""
+        return self.finance.apply_payment_result(batch_id, result)
+
+    @_persisted
+    def collect_payment_result(self, batch_id: str) -> dict[str, Any]:
+        """主动向模拟打款端查询结果并收尾（丢失/重启恢复场景）。"""
+        return self.finance.collect_payment_result(batch_id)
+
+    def get_batch(self, batch_id: str) -> dict[str, Any]:
+        """批次状态与逐笔明细（打款 + 抵扣）。"""
+        with self._lock:
+            return self.finance.require_batch(batch_id).to_dict()
+
+    def list_batches(self, carrier_id: str) -> dict[str, Any]:
+        """承运方全部结算批次。"""
+        with self._lock:
+            return self.finance.list_batches(carrier_id)
+
+    @_persisted
+    def mock_payment_set_outcome(self, batch_no: str,
+                                 outcome: str) -> dict[str, Any]:
+        """模拟打款端：按批次编号先确定成功或失败。"""
+        return self.finance.payments.set_outcome(batch_no, outcome)
+
+    def mock_payment_record(self, batch_no: str) -> dict[str, Any]:
+        """模拟打款端记录查询（请求与已确定的结果）。"""
+        with self._lock:
+            record = self.finance.payments.get_record(batch_no)
+            if record is None:
+                raise NotFoundError(f"打款端没有批次记录: {batch_no}",
+                                    code="PAYMENT_RECORD_NOT_FOUND")
+            return record
+
+    def mock_payment_records(self) -> dict[str, Any]:
+        with self._lock:
+            return {"records": self.finance.payments.list_records()}
 
     # ------------------------------------------------------------ 内部工具
 

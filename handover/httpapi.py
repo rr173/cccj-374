@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
 from .errors import HandoverError
+from .persistence import JsonFileStore
 from .service import HandoverService
 
 
@@ -63,15 +64,15 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         path = self.path.split("?", 1)[0]
+        allowed: list[str] = []
         for route in self.routes:
             match = route.regex.match(path)
             if match is None:
                 continue
             if method not in route.methods:
-                self._write_json(405, {"error": {
-                    "code": "METHOD_NOT_ALLOWED",
-                    "message": f"{method} 不支持，允许: {', '.join(route.methods)}"}})
-                return
+                # 同一路径可能注册了多个方法不同的路由，继续找
+                allowed.extend(route.methods)
+                continue
             try:
                 body = self._read_json() if method in ("POST", "PUT", "PATCH") else {}
                 result = route.handler(self, body, **match.groupdict())
@@ -86,6 +87,15 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
                 result = {"ok": True}
             status, payload = result if isinstance(result, tuple) else (200, result)
             self._write_json(status, payload)
+            return
+        if allowed:
+            self._write_json(405, {"error": {
+                "code": "METHOD_NOT_ALLOWED",
+                "message": f"{method} 不支持，允许: {', '.join(allowed)}"}})
+        else:
+            self._write_json(404, {"error": {
+                "code": "ROUTE_NOT_FOUND",
+                "message": f"路径不存在: {path}"}})
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -194,6 +204,66 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
     def h_receipts(self, body: dict) -> Any:
         return {"receipts": self.service.receipts.list_receipts()}
 
+    # --- 货运财务 ---------------------------------------------------------
+
+    def h_create_carrier(self, body: dict) -> Any:
+        return 201, self.service.register_carrier(
+            code=self._require(body, "code"), name=body.get("name"),
+            carrier_id=body.get("id")).to_dict()
+
+    def h_get_carrier(self, body: dict, carrier_id: str) -> Any:
+        return self.service.carrier_summary(carrier_id)
+
+    def h_assign_car_carrier(self, body: dict, car_id: str) -> Any:
+        return self.service.assign_car_carrier(
+            car_id, body.get("carrier_id")).to_dict()
+
+    def h_register_freight(self, body: dict, piece_id: str) -> Any:
+        piece = self.service.register_freight(piece_id, body.get("amount"))
+        return {"piece_id": piece.id, "agreed_freight": piece.agreed_freight,
+                "currency": self.service.finance.currency}
+
+    def h_reduce_freight(self, body: dict, piece_id: str) -> Any:
+        result = self.service.reduce_freight(
+            piece_id, self._require(body, "dispute_no"), body.get("amount"))
+        return (200 if result.get("replayed") else 201), result
+
+    def h_piece_payable(self, body: dict, piece_id: str) -> Any:
+        return self.service.piece_payable(piece_id)
+
+    def h_carrier_payables(self, body: dict, carrier_id: str) -> Any:
+        return self.service.carrier_payables(carrier_id)
+
+    def h_initiate_settlement(self, body: dict, carrier_id: str) -> Any:
+        result = self.service.initiate_settlement(
+            carrier_id, self._require(body, "request_no"))
+        if result.get("replayed") or not result.get("created"):
+            return 200, result
+        return 201, result
+
+    def h_list_batches(self, body: dict, carrier_id: str) -> Any:
+        return self.service.list_batches(carrier_id)
+
+    def h_get_batch(self, body: dict, batch_id: str) -> Any:
+        return self.service.get_batch(batch_id)
+
+    def h_payment_result(self, body: dict, batch_id: str) -> Any:
+        return self.service.apply_payment_result(
+            batch_id, self._require(body, "result"))
+
+    def h_collect_payment(self, body: dict, batch_id: str) -> Any:
+        return self.service.collect_payment_result(batch_id)
+
+    def h_mock_payment_outcome(self, body: dict) -> Any:
+        return self.service.mock_payment_set_outcome(
+            self._require(body, "batch_no"), self._require(body, "outcome"))
+
+    def h_mock_payment_record(self, body: dict, batch_no: str) -> Any:
+        return self.service.mock_payment_record(batch_no)
+
+    def h_mock_payment_records(self, body: dict) -> Any:
+        return self.service.mock_payment_records()
+
     def _require_driver(self, body: dict) -> str:
         driver_id = self._driver_id() or body.get("driver_id")
         if not driver_id:
@@ -229,12 +299,48 @@ def _build_routes(handler: type[HandoverHTTPHandler]) -> None:
     r.append(_Route("/api/v1/pieces/{piece_id}/trace", ["GET"], handler.h_piece_trace))
     r.append(_Route("/api/v1/receipts", ["GET"], handler.h_receipts))
 
+    # 货运财务
+    r.append(_Route("/api/v1/carriers", ["POST"], handler.h_create_carrier))
+    r.append(_Route("/api/v1/carriers/{carrier_id}", ["GET"], handler.h_get_carrier))
+    r.append(_Route("/api/v1/cars/{car_id}/carrier", ["POST"],
+                    handler.h_assign_car_carrier))
+    r.append(_Route("/api/v1/pieces/{piece_id}/freight", ["POST"],
+                    handler.h_register_freight))
+    r.append(_Route("/api/v1/pieces/{piece_id}/reductions", ["POST"],
+                    handler.h_reduce_freight))
+    r.append(_Route("/api/v1/pieces/{piece_id}/payable", ["GET"],
+                    handler.h_piece_payable))
+    r.append(_Route("/api/v1/carriers/{carrier_id}/payables", ["GET"],
+                    handler.h_carrier_payables))
+    r.append(_Route("/api/v1/carriers/{carrier_id}/settlements", ["POST"],
+                    handler.h_initiate_settlement))
+    r.append(_Route("/api/v1/carriers/{carrier_id}/settlement-batches", ["GET"],
+                    handler.h_list_batches))
+    r.append(_Route("/api/v1/settlement-batches/{batch_id}", ["GET"],
+                    handler.h_get_batch))
+    r.append(_Route("/api/v1/settlement-batches/{batch_id}/payment-result",
+                    ["POST"], handler.h_payment_result))
+    r.append(_Route("/api/v1/settlement-batches/{batch_id}/collect",
+                    ["POST"], handler.h_collect_payment))
+    r.append(_Route("/api/v1/mock-payments", ["POST"],
+                    handler.h_mock_payment_outcome))
+    r.append(_Route("/api/v1/mock-payments", ["GET"],
+                    handler.h_mock_payment_records))
+    r.append(_Route("/api/v1/mock-payments/{batch_no}", ["GET"],
+                    handler.h_mock_payment_record))
+
 
 def create_server(host: str = "127.0.0.1", port: int = 0,
-                  service: Optional[HandoverService] = None
+                  service: Optional[HandoverService] = None,
+                  data_file: Optional[str] = None
                   ) -> ThreadingHTTPServer:
-    """构造可直接 ``serve_forever()`` 的服务器；port=0 时由系统分配端口。"""
-    service = service or HandoverService()
+    """构造可直接 ``serve_forever()`` 的服务器；port=0 时由系统分配端口。
+
+    ``data_file`` 非空时启用 JSON 快照持久化（进程重启后自动恢复）。
+    """
+    if service is None:
+        store = JsonFileStore(data_file) if data_file else None
+        service = HandoverService(store=store)
 
     handler = type("BoundHandoverHTTPHandler", (HandoverHTTPHandler,),
                    {"service": service, "routes": []})

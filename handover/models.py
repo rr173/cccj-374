@@ -63,9 +63,16 @@ class EventType(str, Enum):
 class Car:
     id: str
     code: str
+    # 交付前可为车辆登记承运方；有约定运费的货件按交付时载车的承运方计费
+    carrier_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "code": self.code}
+        return {"id": self.id, "code": self.code, "carrier_id": self.carrier_id}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Car":
+        return cls(id=data["id"], code=data["code"],
+                   carrier_id=data.get("carrier_id"))
 
 
 @dataclass
@@ -77,6 +84,10 @@ class Driver:
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "car_id": self.car_id}
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Driver":
+        return cls(id=data["id"], name=data["name"], car_id=data.get("car_id"))
+
 
 @dataclass
 class Station:
@@ -85,6 +96,10 @@ class Station:
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "code": self.code}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Station":
+        return cls(id=data["id"], code=data["code"])
 
 
 @dataclass
@@ -106,6 +121,15 @@ class Waybill:
             "piece_ids": list(self.piece_ids),
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Waybill":
+        return cls(
+            id=data["id"], code=data["code"],
+            origin_station_id=data["origin_station_id"],
+            destination_station_id=data["destination_station_id"],
+            piece_ids=list(data.get("piece_ids", [])),
+        )
+
 
 @dataclass
 class Piece:
@@ -122,6 +146,8 @@ class Piece:
     # 货件当前挂在哪个未完结交接单上（同一时刻至多一个）
     active_doc_id: Optional[str] = None
     created_at: float = field(default_factory=now_ts)
+    # 约定运费（整数分，单一币种由服务级配置保证）；交付前登记
+    agreed_freight: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,7 +161,21 @@ class Piece:
             "delivered_at": self.delivered_at,
             "active_doc_id": self.active_doc_id,
             "created_at": self.created_at,
+            "agreed_freight": self.agreed_freight,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Piece":
+        return cls(
+            id=data["id"], waybill_id=data["waybill_id"], seal_no=data["seal_no"],
+            custody=Custody(data["custody"]),
+            car_id=data.get("car_id"), station_id=data.get("station_id"),
+            delivered_station_id=data.get("delivered_station_id"),
+            delivered_at=data.get("delivered_at"),
+            active_doc_id=data.get("active_doc_id"),
+            created_at=data.get("created_at", now_ts()),
+            agreed_freight=data.get("agreed_freight"),
+        )
 
 
 @dataclass
@@ -156,6 +196,16 @@ class HandoverItem:
             "loaded_at": self.loaded_at,
             "load_report_id": self.load_report_id,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HandoverItem":
+        return cls(
+            piece_id=data["piece_id"], status=PlanStatus(data["status"]),
+            unloaded_at=data.get("unloaded_at"),
+            unload_report_id=data.get("unload_report_id"),
+            loaded_at=data.get("loaded_at"),
+            load_report_id=data.get("load_report_id"),
+        )
 
 
 @dataclass
@@ -200,6 +250,23 @@ class HandoverDoc:
             "items": [it.to_dict() for it in self.ordered_items()],
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HandoverDoc":
+        doc = cls(
+            id=data["id"], doc_no=data["doc_no"], station_id=data["station_id"],
+            from_car_id=data.get("from_car_id"), to_car_id=data["to_car_id"],
+            status=DocStatus(data["status"]),
+            issued_to_driver_id=data.get("issued_to_driver_id"),
+            pickup_at=data.get("pickup_at"),
+            created_at=data.get("created_at", now_ts()),
+            completed_at=data.get("completed_at"),
+            cancelled_at=data.get("cancelled_at"),
+            cancel_reason=data.get("cancel_reason"),
+        )
+        doc.items = {it["piece_id"]: HandoverItem.from_dict(it)
+                     for it in data.get("items", [])}
+        return doc
+
 
 @dataclass
 class CustodyEvent:
@@ -233,3 +300,15 @@ class CustodyEvent:
             "driver_id": self.driver_id,
             "detail": self.detail,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CustodyEvent":
+        return cls(
+            id=data["id"], event_type=EventType(data["event_type"]),
+            piece_id=data["piece_id"], at=data["at"],
+            station_id=data.get("station_id"), car_id=data.get("car_id"),
+            from_car_id=data.get("from_car_id"), to_car_id=data.get("to_car_id"),
+            doc_id=data.get("doc_id"), report_id=data.get("report_id"),
+            driver_id=data.get("driver_id"),
+            detail=dict(data.get("detail", {})),
+        )

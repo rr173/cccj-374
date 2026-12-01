@@ -120,6 +120,80 @@ def main() -> None:
 
     receipts = c.must(200, "GET", "/api/v1/receipts")
     print("7) 模拟回执共", len(receipts["receipts"]), "条，均为本地模拟受理")
+
+    # ================= 货运财务：承运方结算运费 =================
+
+    # 登记承运方并挂到新车；新货件登记约定运费（整数分）
+    carrier = c.must(201, "POST", "/api/v1/carriers",
+                     body={"code": "CARR-1", "name": "顺达承运"})
+    c.must(200, "POST", f"/api/v1/cars/{car2['id']}/carrier",
+           body={"carrier_id": carrier["id"]})
+    p3 = c.must(201, "POST", "/api/v1/pieces", body={
+        "waybill_id": wb["id"], "seal_no": "SEAL-3", "car_id": car2["id"]})
+    c.must(200, "POST", f"/api/v1/pieces/{p3['id']}/freight",
+           body={"amount": 12000})
+    print("8) 承运方登记上车、货件约定运费 12000 分（CNY）")
+
+    # 最终交付后才产生应付
+    delivered = c.must(200, "POST", "/api/v1/deliveries",
+                       body={"piece_ids": [p3["id"]], "report_id": "DEV-RPT-4"},
+                       driver=drv2["id"])
+    assert delivered["results"][0]["payable"]["carrier_id"] == carrier["id"]
+    payable = c.must(200, "GET", f"/api/v1/pieces/{p3['id']}/payable")
+    assert payable["unpaid"] == 12000
+    print("9) p3 交付产生应付 12000 分，承运方 =", carrier["code"])
+
+    # 争议调减（同编号重送幂等）
+    c.must(201, "POST", f"/api/v1/pieces/{p3['id']}/reductions",
+           body={"dispute_no": "DSP-1", "amount": 2000})
+    replay = c.must(200, "POST", f"/api/v1/pieces/{p3['id']}/reductions",
+                    body={"dispute_no": "DSP-1", "amount": 2000})
+    assert replay["replayed"] is True
+    payable = c.must(200, "GET", f"/api/v1/pieces/{p3['id']}/payable")
+    assert payable["adjusted_amount"] == 10000
+    print("10) 争议调减 2000 分（重送幂等），调减后运费 10000 分")
+
+    # 发起结算 → 打款端先定结果 → 回调送达入账
+    settle = c.must(201, "POST",
+                    f"/api/v1/carriers/{carrier['id']}/settlements",
+                    body={"request_no": "SET-1"})
+    batch = settle["batch"]
+    assert batch["total_payment"] == 10000
+    c.must(200, "POST", "/api/v1/mock-payments",
+           body={"batch_no": batch["batch_no"], "outcome": "success"})
+    done = c.must(200, "POST",
+                  f"/api/v1/settlement-batches/{batch['id']}/payment-result",
+                  body={"result": "success"})
+    assert done["batch"]["status"] == "PAID"
+    payable = c.must(200, "GET", f"/api/v1/pieces/{p3['id']}/payable")
+    assert payable["settled_amount"] == 10000 and payable["unpaid"] == 0
+    print("11) 结算批次", batch["batch_no"], "打款成功入账，p3 已结清")
+
+    # 打款后调减 → 多付；新交付的未付款被多付抵扣
+    c.must(201, "POST", f"/api/v1/pieces/{p3['id']}/reductions",
+           body={"dispute_no": "DSP-2", "amount": 3000})
+    p4 = c.must(201, "POST", "/api/v1/pieces", body={
+        "waybill_id": wb["id"], "seal_no": "SEAL-4", "car_id": car2["id"]})
+    c.must(200, "POST", f"/api/v1/pieces/{p4['id']}/freight",
+           body={"amount": 2500})
+    c.must(200, "POST", "/api/v1/deliveries",
+           body={"piece_ids": [p4["id"]], "report_id": "DEV-RPT-5"},
+           driver=drv2["id"])
+    settle2 = c.must(201, "POST",
+                     f"/api/v1/carriers/{carrier['id']}/settlements",
+                     body={"request_no": "SET-2"})
+    batch2 = settle2["batch"]
+    assert batch2["offsets"] == [{
+        "unpaid_piece_id": p4["id"], "overpaid_piece_id": p3["id"],
+        "amount": 2500}]
+    assert batch2["total_payment"] == 0 and batch2["status"] == "SETTLED"
+    print("12) p3 多付 3000 分，其中 2500 分抵扣 p4 未付 → 全额抵扣直接结清")
+    payable4 = c.must(200, "GET", f"/api/v1/pieces/{p4['id']}/payable")
+    assert payable4["settled_amount"] == 2500
+    summary = c.must(200, "GET", f"/api/v1/carriers/{carrier['id']}")
+    assert summary["total_overpaid"] == 500
+    print("13) 承运方汇总：未付 0，多付 500 分（留待后续结算抵扣）")
+
     server.shutdown()
     server.server_close()
     print("\n冒烟测试全部通过 ✔")
