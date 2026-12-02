@@ -57,6 +57,13 @@ class EventType(str, Enum):
     DOC_CREATED = "DOC_CREATED"
     DOC_CANCELLED = "DOC_CANCELLED"
     DOC_COMPLETED = "DOC_COMPLETED"
+    # 调度订舱
+    BOOKING_CREATED = "BOOKING_CREATED"          # 订舱确认（已占齐全程）
+    BOOKING_REBOOKED = "BOOKING_REBOOKED"        # 自动改签成功
+    BOOKING_PENDING = "BOOKING_PENDING"          # 无可行路线，待安排
+    BOARDED_TRAIN = "BOARDED_TRAIN"              # 确认发车，货件装走在途
+    ALIGHTED_TRAIN = "ALIGHTED_TRAIN"            # 中转站到站，入站待装
+    ARRIVED_AT_DESTINATION = "ARRIVED_AT_DESTINATION"  # 到目的站，留车上等交付
 
 
 @dataclass
@@ -148,6 +155,15 @@ class Piece:
     created_at: float = field(default_factory=now_ts)
     # 约定运费（整数分，单一币种由服务级配置保证）；交付前登记
     agreed_freight: Optional[int] = None
+    # ---- 调度订舱 ----
+    # 办理中的订舱（同一时刻至多一个；交付时清除）
+    active_booking_id: Optional[str] = None
+    # 当前随车车次（确认发车时登记；中转下车或交付时清除）
+    on_train_id: Optional[str] = None
+    # 实际到达本站的营业时刻（分钟）：接续须再等至少 15 分钟；非随车到站为 None
+    station_available_at: Optional[int] = None
+    # 已实际走完的车次（追加写）：train_id/train_no/发到站/实际发到时刻
+    train_rides: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -162,6 +178,10 @@ class Piece:
             "active_doc_id": self.active_doc_id,
             "created_at": self.created_at,
             "agreed_freight": self.agreed_freight,
+            "active_booking_id": self.active_booking_id,
+            "on_train_id": self.on_train_id,
+            "station_available_at": self.station_available_at,
+            "train_rides": [dict(r) for r in self.train_rides],
         }
 
     @classmethod
@@ -175,6 +195,10 @@ class Piece:
             active_doc_id=data.get("active_doc_id"),
             created_at=data.get("created_at", now_ts()),
             agreed_freight=data.get("agreed_freight"),
+            active_booking_id=data.get("active_booking_id"),
+            on_train_id=data.get("on_train_id"),
+            station_available_at=data.get("station_available_at"),
+            train_rides=[dict(r) for r in data.get("train_rides", [])],
         )
 
 

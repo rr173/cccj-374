@@ -271,6 +271,84 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
                                 code="DRIVER_REQUIRED", status=401)
         return driver_id
 
+    # --- 调度订舱 ---------------------------------------------------------
+
+    @staticmethod
+    def _created_or_replayed(result: dict, created_status: int = 201):
+        return (200 if result.get("replayed") else created_status), result
+
+    def h_dispatch_publish_train(self, body: dict) -> Any:
+        result = self.service.publish_train(
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"),
+            train_no=self._require(body, "train_no"),
+            car_id=self._require(body, "car_id"),
+            origin_station_id=self._require(body, "origin_station_id"),
+            dest_station_id=self._require(body, "dest_station_id"),
+            planned_departure=self._require(body, "planned_departure"),
+            planned_arrival=self._require(body, "planned_arrival"),
+            capacity=self._require(body, "capacity"),
+            train_id=body.get("id"))
+        return self._created_or_replayed(result)
+
+    def h_dispatch_list_trains(self, body: dict) -> Any:
+        return self.service.list_trains()
+
+    def h_dispatch_get_train(self, body: dict, train_id: str) -> Any:
+        return self.service.get_train_view(train_id)
+
+    def h_dispatch_reschedule_train(self, body: dict, train_id: str) -> Any:
+        return self.service.reschedule_train(
+            train_id,
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"),
+            planned_departure=self._require(body, "planned_departure"),
+            planned_arrival=self._require(body, "planned_arrival"))
+
+    def h_dispatch_cancel_train(self, body: dict, train_id: str) -> Any:
+        return self.service.cancel_train(
+            train_id,
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"))
+
+    def h_dispatch_depart(self, body: dict, train_id: str) -> Any:
+        return self.service.confirm_departure(
+            train_id,
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"),
+            piece_ids=body.get("piece_ids") or [])
+
+    def h_dispatch_arrive(self, body: dict, train_id: str) -> Any:
+        return self.service.confirm_arrival(
+            train_id,
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"),
+            actual_arrival=self._require(body, "actual_arrival"))
+
+    def h_dispatch_create_booking(self, body: dict) -> Any:
+        result = self.service.create_booking(
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"),
+            piece_id=self._require(body, "piece_id"),
+            latest_arrival=self._require(body, "latest_arrival"),
+            booking_id=body.get("id"))
+        return self._created_or_replayed(result)
+
+    def h_dispatch_get_booking(self, body: dict, booking_id: str) -> Any:
+        return self.service.get_booking_view(booking_id)
+
+    def h_dispatch_retry_booking(self, body: dict, booking_id: str) -> Any:
+        return self.service.retry_booking(
+            booking_id,
+            op_no=self._require(body, "op_no"),
+            business_time=self._require(body, "business_time"))
+
+    def h_dispatch_piece_view(self, body: dict, piece_id: str) -> Any:
+        return self.service.piece_dispatch_view(piece_id)
+
+    def h_dispatch_status(self, body: dict) -> Any:
+        return self.service.dispatch_status()
+
 
 def _build_routes(handler: type[HandoverHTTPHandler]) -> None:
     r = handler.routes
@@ -328,6 +406,32 @@ def _build_routes(handler: type[HandoverHTTPHandler]) -> None:
                     handler.h_mock_payment_records))
     r.append(_Route("/api/v1/mock-payments/{batch_no}", ["GET"],
                     handler.h_mock_payment_record))
+
+    # 调度订舱
+    r.append(_Route("/api/v1/dispatch/status", ["GET"],
+                    handler.h_dispatch_status))
+    r.append(_Route("/api/v1/dispatch/trains", ["POST"],
+                    handler.h_dispatch_publish_train))
+    r.append(_Route("/api/v1/dispatch/trains", ["GET"],
+                    handler.h_dispatch_list_trains))
+    r.append(_Route("/api/v1/dispatch/trains/{train_id}", ["GET"],
+                    handler.h_dispatch_get_train))
+    r.append(_Route("/api/v1/dispatch/trains/{train_id}/reschedule", ["POST"],
+                    handler.h_dispatch_reschedule_train))
+    r.append(_Route("/api/v1/dispatch/trains/{train_id}/cancel", ["POST"],
+                    handler.h_dispatch_cancel_train))
+    r.append(_Route("/api/v1/dispatch/trains/{train_id}/depart", ["POST"],
+                    handler.h_dispatch_depart))
+    r.append(_Route("/api/v1/dispatch/trains/{train_id}/arrive", ["POST"],
+                    handler.h_dispatch_arrive))
+    r.append(_Route("/api/v1/dispatch/bookings", ["POST"],
+                    handler.h_dispatch_create_booking))
+    r.append(_Route("/api/v1/dispatch/bookings/{booking_id}", ["GET"],
+                    handler.h_dispatch_get_booking))
+    r.append(_Route("/api/v1/dispatch/bookings/{booking_id}/retry", ["POST"],
+                    handler.h_dispatch_retry_booking))
+    r.append(_Route("/api/v1/dispatch/pieces/{piece_id}", ["GET"],
+                    handler.h_dispatch_piece_view))
 
 
 def create_server(host: str = "127.0.0.1", port: int = 0,

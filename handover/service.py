@@ -16,9 +16,20 @@
 from __future__ import annotations
 
 import functools
+import json
 import threading
 from typing import Any, Callable, Optional
 
+from .dispatch import (
+    TRANSFER_MINUTES,
+    Booking,
+    BookingLeg,
+    BookingStatus,
+    LegStatus,
+    Train,
+    TrainStatus,
+    find_route,
+)
 from .errors import (
     ConflictError,
     NotFoundError,
@@ -84,6 +95,13 @@ class HandoverService:
         self.events: list[CustodyEvent] = []
         # report_id -> 首次受理时的响应（离线补传幂等的事实依据）
         self._accepted_reports: dict[str, dict[str, Any]] = {}
+        # ---- 调度订舱 ----
+        self.trains: dict[str, Train] = {}
+        self.bookings: dict[str, Booking] = {}
+        self._booking_seq = 0          # 订舱受理顺序
+        self._business_time = 0        # 当前营业时刻（整数分钟，单调不减）
+        # op_no -> {"content": 规范化内容, "response": 首次结果}（调度写入幂等）
+        self._dispatch_ops: dict[str, dict[str, Any]] = {}
         self.receipts = MockReceiptGateway()
         # 货运财务台账（承运方/应付/调减/结算批次/模拟打款端）
         self.finance = FinanceLedger(clock=self._clock, currency=currency)
@@ -169,6 +187,11 @@ class HandoverService:
             "docs": [d.to_dict() for d in self.docs.values()],
             "events": [e.to_dict() for e in self.events],
             "accepted_reports": self._accepted_reports,
+            "business_time": self._business_time,
+            "booking_seq": self._booking_seq,
+            "trains": [t.to_dict() for t in self.trains.values()],
+            "bookings": [b.to_dict() for b in self.bookings.values()],
+            "dispatch_ops": self._dispatch_ops,
             "receipts": self.receipts.snapshot(),
             "finance": self.finance.snapshot(),
         }
@@ -187,6 +210,13 @@ class HandoverService:
                      for d in data.get("docs", [])}
         self.events = [CustodyEvent.from_dict(e) for e in data.get("events", [])]
         self._accepted_reports = dict(data.get("accepted_reports", {}))
+        self._business_time = data.get("business_time", 0)
+        self._booking_seq = data.get("booking_seq", 0)
+        self.trains = {t["id"]: Train.from_dict(t)
+                       for t in data.get("trains", [])}
+        self.bookings = {b["id"]: Booking.from_dict(b)
+                         for b in data.get("bookings", [])}
+        self._dispatch_ops = dict(data.get("dispatch_ops", {}))
         self.receipts.restore(data.get("receipts", {}))
         self.finance.restore(data.get("finance", {}))
 
@@ -313,6 +343,15 @@ class HandoverService:
                         f"货件 {piece.id} 已挂在未完结交接单 {piece.active_doc_id} 上",
                         code="PIECE_ALREADY_PLANNED",
                         details={"piece_id": piece.id, "active_doc_id": piece.active_doc_id},
+                    )
+                if piece.active_booking_id is not None:
+                    # 订舱办理中的货件不能用普通交接单移动
+                    raise ConflictError(
+                        f"货件 {piece.id} 订舱办理中（{piece.active_booking_id}），"
+                        f"不能用交接单移至其他车站",
+                        code="PIECE_IN_BOOKING",
+                        details={"piece_id": piece.id,
+                                 "booking_id": piece.active_booking_id},
                     )
                 if piece.custody is Custody.DELIVERED:
                     # 已在原车完成交付的件不能换挂
@@ -572,6 +611,19 @@ class HandoverService:
                             "station_id": piece.station_id,
                         },
                     )
+                if piece.on_train_id is not None:
+                    # 订舱货件的最终交付资格须来自实际到达：
+                    # 随车车次未确认到站前不能提前交付
+                    train = self.trains.get(piece.on_train_id)
+                    if train is not None and train.status is not TrainStatus.ARRIVED:
+                        raise ConflictError(
+                            f"货件 {pid} 随车车次 {train.train_no} 尚未确认到站，"
+                            f"最终交付须以实际到达为准",
+                            code="PIECE_IN_TRANSIT",
+                            details={"piece_id": pid, "train_id": train.id,
+                                     "train_no": train.train_no,
+                                     "train_status": train.status.value},
+                        )
                 waybill = self._get(self.waybills, piece.waybill_id, "waybill")
                 if station_id is not None and station_id != waybill.destination_station_id:
                     raise ValidationError(
@@ -609,6 +661,15 @@ class HandoverService:
                 # 若还挂在未完结交接单上，交付后该件的换挂计划自然落空，
                 # 但单据本身保持 OPEN 等待取消；交付事实不可被回写
                 piece.active_doc_id = None
+                # 调度订舱随交付完结：清除随车车次与办理中订舱
+                piece.on_train_id = None
+                piece.station_available_at = None
+                if piece.active_booking_id is not None:
+                    booking = self.bookings.get(piece.active_booking_id)
+                    if booking is not None \
+                            and booking.status is not BookingStatus.FULFILLED:
+                        booking.status = BookingStatus.FULFILLED
+                    piece.active_booking_id = None
                 receipt = self.receipts.issue(
                     "DELIVER", pid, {"report_id": report_id,
                                      "station_id": destination_station_id})
@@ -856,6 +917,739 @@ class HandoverService:
     def mock_payment_records(self) -> dict[str, Any]:
         with self._lock:
             return {"records": self.finance.payments.list_records()}
+
+    # ------------------------------------------------------------ 调度订舱
+    #
+    # 每次调度写入都带操作编号 op_no 与当前营业时刻 business_time（整数分钟）：
+    #   * 同号同内容重送返回原结果，同号不同内容冲突（DISPATCH_OP_CONFLICT）；
+    #   * 新操作的营业时刻不得倒退（BUSINESS_TIME_REGRESS）；
+    #   * 写入成功后统一重验证未走路线，失效订舱按受理顺序自动改签。
+    # 所有方法都在同一把重入锁内先校验后提交，无效操作或并发争抢
+    # 不会留下部分订舱或移交状态。
+
+    @staticmethod
+    def _require_minutes(value: Any, field_name: str) -> int:
+        """营业时刻/时刻字段必须为非负整数分钟（JSON true/false 也算 int，须排除）。"""
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValidationError(
+                f"{field_name} 必须为非负整数分钟", code="INVALID_TIME",
+                details={"field": field_name, "value": value})
+        return value
+
+    def _get_train(self, train_id: str) -> Train:
+        return self._get(self.trains, train_id, "train")
+
+    def _get_booking(self, booking_id: str) -> Booking:
+        return self._get(self.bookings, booking_id, "booking")
+
+    def _check_op_no(self, op_no: Any) -> str:
+        if not op_no or not isinstance(op_no, str) or not op_no.strip():
+            raise ValidationError("op_no 必填，用于调度写入幂等识别",
+                                  code="MISSING_FIELD",
+                                  details={"field": "op_no"})
+        return op_no
+
+    def _dispatch_write(self, op_no: Any, business_time: Any,
+                        content: dict[str, Any],
+                        fn: Callable[[int], dict[str, Any]]) -> dict[str, Any]:
+        """调度写入骨架：操作编号幂等 + 营业时刻单调 + 改签重验证。
+
+        ``fn`` 接收生效后的营业时刻，须先校验后提交；任何异常都会回滚
+        营业时刻且不记录操作编号，保证无效操作不留痕迹。
+        """
+        with self._lock:
+            op_no = self._check_op_no(op_no)
+            bt = self._require_minutes(business_time, "business_time")
+            canonical = json.dumps(content, ensure_ascii=False, sort_keys=True)
+            seen = self._dispatch_ops.get(op_no)
+            if seen is not None:
+                if seen["content"] != canonical:
+                    raise ConflictError(
+                        f"操作编号 {op_no} 已用于其它内容",
+                        code="DISPATCH_OP_CONFLICT",
+                        details={"op_no": op_no})
+                return {"replayed": True, **seen["response"]}
+            if bt < self._business_time:
+                raise StateError(
+                    f"营业时刻不得倒退：当前 {self._business_time}，本次 {bt}",
+                    code="BUSINESS_TIME_REGRESS",
+                    details={"current_business_time": self._business_time,
+                             "requested": bt})
+            old_bt = self._business_time
+            self._business_time = bt
+            try:
+                result = fn(bt)
+                rebooking = self._revalidate_bookings()
+            except Exception:
+                self._business_time = old_bt
+                raise
+            result["rebooking"] = rebooking
+            result["business_time"] = self._business_time
+            self._dispatch_ops[op_no] = {"content": canonical, "response": result}
+            return result
+
+    # ---- 车次发布 / 改点 / 取消 ----
+
+    @_persisted
+    def publish_train(self, op_no: Any, business_time: Any, train_no: Any,
+                      car_id: Any, origin_station_id: Any, dest_station_id: Any,
+                      planned_departure: Any, planned_arrival: Any, capacity: Any,
+                      train_id: Optional[str] = None) -> dict[str, Any]:
+        """发布点到点车次。"""
+        content = {"action": "publish_train", "train_no": train_no,
+                   "car_id": car_id, "origin_station_id": origin_station_id,
+                   "dest_station_id": dest_station_id,
+                   "planned_departure": planned_departure,
+                   "planned_arrival": planned_arrival, "capacity": capacity,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            self._get(self.cars, car_id, "car")
+            self._get(self.stations, origin_station_id, "station")
+            self._get(self.stations, dest_station_id, "station")
+            if origin_station_id == dest_station_id:
+                raise ValidationError("车次起点站与终点站不能相同",
+                                      code="SAME_STATION")
+            if not train_no or not isinstance(train_no, str) \
+                    or not train_no.strip():
+                raise ValidationError("车次编号必填", code="INVALID_TRAIN_NO")
+            if any(t.train_no == train_no for t in self.trains.values()):
+                raise ValidationError(f"车次编号已存在: {train_no}",
+                                      code="TRAIN_NO_DUPLICATE")
+            dep = self._require_minutes(planned_departure, "planned_departure")
+            arr = self._require_minutes(planned_arrival, "planned_arrival")
+            if arr <= dep:
+                raise ValidationError("预计到达必须晚于预计发车",
+                                      code="INVALID_TIME")
+            if dep < bt:
+                raise StateError("计划出发早于当前营业时刻",
+                                 code="DEPARTURE_IN_PAST",
+                                 details={"planned_departure": dep,
+                                          "business_time": bt})
+            if isinstance(capacity, bool) or not isinstance(capacity, int) \
+                    or capacity <= 0:
+                raise ValidationError("容量必须为正整数（以件计）",
+                                      code="INVALID_CAPACITY")
+            train = Train(
+                id=train_id or new_id("trn"), train_no=train_no, car_id=car_id,
+                origin_station_id=origin_station_id,
+                dest_station_id=dest_station_id,
+                planned_departure=dep, planned_arrival=arr, capacity=capacity)
+            self.trains[train.id] = train
+            return {"train": self._train_view(train)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    @_persisted
+    def reschedule_train(self, train_id: str, op_no: Any, business_time: Any,
+                         planned_departure: Any, planned_arrival: Any
+                         ) -> dict[str, Any]:
+        """发车前修改预计发到时间。"""
+        content = {"action": "reschedule_train", "train_id": train_id,
+                   "planned_departure": planned_departure,
+                   "planned_arrival": planned_arrival,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            train = self._get_train(train_id)
+            if train.status is not TrainStatus.SCHEDULED:
+                raise StateError(
+                    f"车次 {train.train_no} 已 {train.status.value}，不能改发到时间",
+                    code="TRAIN_NOT_SCHEDULED",
+                    details={"train_id": train.id, "status": train.status.value})
+            dep = self._require_minutes(planned_departure, "planned_departure")
+            arr = self._require_minutes(planned_arrival, "planned_arrival")
+            if arr <= dep:
+                raise ValidationError("预计到达必须晚于预计发车",
+                                      code="INVALID_TIME")
+            if dep < bt:
+                raise StateError("计划出发早于当前营业时刻",
+                                 code="DEPARTURE_IN_PAST",
+                                 details={"planned_departure": dep,
+                                          "business_time": bt})
+            train.planned_departure = dep
+            train.planned_arrival = arr
+            return {"train": self._train_view(train)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    @_persisted
+    def cancel_train(self, train_id: str, op_no: Any,
+                     business_time: Any) -> dict[str, Any]:
+        """发车前取消车次（停运）；已发出、在途与到站记录继续有效。"""
+        content = {"action": "cancel_train", "train_id": train_id,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            train = self._get_train(train_id)
+            if train.status is not TrainStatus.SCHEDULED:
+                raise StateError(
+                    f"车次 {train.train_no} 已 {train.status.value}，不能取消",
+                    code="TRAIN_NOT_SCHEDULED",
+                    details={"train_id": train.id, "status": train.status.value})
+            train.status = TrainStatus.CANCELLED
+            train.cancelled_at = bt
+            return {"train": self._train_view(train)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    # ---- 发车 / 到站 ----
+
+    @_persisted
+    def confirm_departure(self, train_id: str, op_no: Any, business_time: Any,
+                          piece_ids: Any) -> dict[str, Any]:
+        """在车次公布的出发时刻提交实际装走清单并确认发车。
+
+        清单只能包含该站实际待装、下一段已订该车次的货件，可以为空；
+        确认后清单冻结，任何后来的操作都不能改动。
+        """
+        content = {"action": "confirm_departure", "train_id": train_id,
+                   "piece_ids": list(piece_ids) if piece_ids else [],
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            train = self._get_train(train_id)
+            if train.status is not TrainStatus.SCHEDULED:
+                raise StateError(
+                    f"车次 {train.train_no} 已 {train.status.value}，不能确认发车",
+                    code="TRAIN_NOT_SCHEDULED",
+                    details={"train_id": train.id, "status": train.status.value})
+            if bt < train.planned_departure:
+                raise StateError(
+                    f"未到车次 {train.train_no} 公布的出发时刻 "
+                    f"{train.planned_departure}（当前营业时刻 {bt}）",
+                    code="TRAIN_NOT_DUE",
+                    details={"planned_departure": train.planned_departure,
+                             "business_time": bt})
+            if any(t.id != train.id and t.car_id == train.car_id
+                   and t.status is TrainStatus.DEPARTED
+                   for t in self.trains.values()):
+                raise ConflictError(
+                    f"车辆 {train.car_id} 仍在途，不能确认该车再次发车",
+                    code="CAR_IN_TRANSIT",
+                    details={"car_id": train.car_id})
+            if piece_ids is None:
+                ids: list[str] = []
+            elif not isinstance(piece_ids, list):
+                raise ValidationError("piece_ids 必须为数组")
+            else:
+                ids = list(piece_ids)
+            if len(set(ids)) != len(ids):
+                raise ValidationError("装车清单内货件重复")
+
+            # ---- 校验阶段：全部通过后才提交，保证不留下部分移交状态 ----
+            for pid in ids:
+                piece = self._get_piece(pid)
+                if piece.custody is not Custody.AT_STATION \
+                        or piece.station_id != train.origin_station_id:
+                    raise ConflictError(
+                        f"货件 {pid} 不在车次起点站实际待装",
+                        code="PIECE_NOT_AT_STATION",
+                        details={"piece_id": pid,
+                                 "custody": piece.custody.value,
+                                 "station_id": piece.station_id,
+                                 "origin_station_id": train.origin_station_id})
+                booking = self.bookings.get(piece.active_booking_id or "")
+                nxt = booking.next_leg() if booking is not None else None
+                if nxt is None or nxt.train_id != train.id:
+                    raise ConflictError(
+                        f"货件 {pid} 下一段未订车次 {train.train_no}，不能装走",
+                        code="PIECE_NOT_BOOKED_ON_TRAIN",
+                        details={"piece_id": pid, "train_id": train.id})
+
+            # ---- 提交阶段 ----
+            train.status = TrainStatus.DEPARTED
+            train.actual_departure = bt
+            train.manifest = ids  # 冻结实际发车清单
+            for pid in ids:
+                piece = self.pieces[pid]
+                booking = self.bookings[piece.active_booking_id]
+                leg = booking.next_leg()
+                assert leg is not None and leg.train_id == train.id
+                leg.status = LegStatus.BOARDED
+                piece.custody = Custody.ON_CAR
+                piece.car_id = train.car_id
+                piece.station_id = None
+                piece.on_train_id = train.id
+                piece.station_available_at = None
+                self._record(
+                    EventType.BOARDED_TRAIN, pid,
+                    car_id=train.car_id, station_id=train.origin_station_id,
+                    detail={"train_id": train.id, "train_no": train.train_no,
+                            "dest_station_id": train.dest_station_id,
+                            "booking_id": booking.id, "business_time": bt})
+            return {"train": self._train_view(train),
+                    "boarded_piece_ids": list(ids)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    @_persisted
+    def confirm_arrival(self, train_id: str, op_no: Any, business_time: Any,
+                        actual_arrival: Any) -> dict[str, Any]:
+        """报告实际到达时刻：中转件入站待装，到目的站的件留车上等交付。"""
+        content = {"action": "confirm_arrival", "train_id": train_id,
+                   "actual_arrival": actual_arrival,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            train = self._get_train(train_id)
+            if train.status is not TrainStatus.DEPARTED:
+                raise StateError(
+                    f"车次 {train.train_no} 未在途（{train.status.value}），不能确认到站",
+                    code="TRAIN_NOT_DEPARTED",
+                    details={"train_id": train.id, "status": train.status.value})
+            arr = self._require_minutes(actual_arrival, "actual_arrival")
+            if train.actual_departure is not None \
+                    and arr < train.actual_departure:
+                raise ValidationError("实际到达不能早于实际发车",
+                                      code="INVALID_TIME")
+            if arr > bt:
+                raise ValidationError("实际到达不能晚于当前营业时刻",
+                                      code="INVALID_TIME")
+            train.status = TrainStatus.ARRIVED
+            train.actual_arrival = arr
+            arrived: list[dict[str, Any]] = []
+            for pid in (train.manifest or []):
+                piece = self.pieces[pid]
+                booking = self.bookings.get(piece.active_booking_id or "")
+                if booking is not None:
+                    for leg in booking.boarded_legs():
+                        if leg.train_id == train.id:
+                            leg.status = LegStatus.DONE
+                piece.train_rides.append({
+                    "train_id": train.id, "train_no": train.train_no,
+                    "origin_station_id": train.origin_station_id,
+                    "dest_station_id": train.dest_station_id,
+                    "departed_at": train.actual_departure, "arrived_at": arr})
+                waybill = self.waybills.get(piece.waybill_id)
+                if waybill is not None \
+                        and waybill.destination_station_id == train.dest_station_id:
+                    # 到目的站：留在该车上等原交付操作确认（即使已晚于订舱时限）
+                    if booking is not None:
+                        booking.status = BookingStatus.FULFILLED
+                    self._record(
+                        EventType.ARRIVED_AT_DESTINATION, pid,
+                        car_id=train.car_id, station_id=train.dest_station_id,
+                        detail={"train_id": train.id, "train_no": train.train_no,
+                                "actual_arrival": arr})
+                    arrived.append({"piece_id": pid,
+                                    "disposition": "ON_CAR_AT_DESTINATION",
+                                    "station_id": train.dest_station_id,
+                                    "car_id": train.car_id})
+                else:
+                    # 中转件入站待装；实际到达至少 15 分钟后才能接续
+                    piece.custody = Custody.AT_STATION
+                    piece.station_id = train.dest_station_id
+                    piece.car_id = None
+                    piece.on_train_id = None
+                    piece.station_available_at = arr
+                    self._record(
+                        EventType.ALIGHTED_TRAIN, pid,
+                        station_id=train.dest_station_id,
+                        detail={"train_id": train.id, "train_no": train.train_no,
+                                "actual_arrival": arr,
+                                "connect_after": arr + TRANSFER_MINUTES})
+                    arrived.append({"piece_id": pid, "disposition": "AT_STATION",
+                                    "station_id": train.dest_station_id})
+            return {"train": self._train_view(train), "arrived": arrived}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    # ---- 订舱 / 重试 ----
+
+    @_persisted
+    def create_booking(self, op_no: Any, business_time: Any, piece_id: Any,
+                       latest_arrival: Any,
+                       booking_id: Optional[str] = None) -> dict[str, Any]:
+        """订舱：一件无未完结交接单的站内待装货件 + 最晚到达时刻。
+
+        目的站取自运单；确认须占住全程每段一个位置；无解时货件保持待安排，
+        可补开车次后为同一订舱重试（保留原时限及受理顺序）。
+        """
+        content = {"action": "create_booking", "piece_id": piece_id,
+                   "latest_arrival": latest_arrival,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            piece = self._get_piece(piece_id)
+            if piece.custody is Custody.DELIVERED:
+                raise ConflictError(f"货件 {piece_id} 已完成最终交付",
+                                    code="PIECE_ALREADY_DELIVERED",
+                                    details={"piece_id": piece_id})
+            if piece.custody is not Custody.AT_STATION:
+                raise ConflictError(
+                    f"订舱仅受理站内待装货件，货件 {piece_id} 当前 "
+                    f"{piece.custody.value}",
+                    code="PIECE_NOT_AT_STATION",
+                    details={"piece_id": piece_id,
+                             "custody": piece.custody.value})
+            if piece.active_doc_id is not None:
+                raise ConflictError(
+                    f"货件 {piece_id} 有未完结交接单，不能订舱",
+                    code="PIECE_ALREADY_PLANNED",
+                    details={"piece_id": piece_id,
+                             "active_doc_id": piece.active_doc_id})
+            if piece.active_booking_id is not None:
+                raise ConflictError(
+                    f"货件 {piece_id} 已有办理中的订舱 "
+                    f"{piece.active_booking_id}",
+                    code="PIECE_ALREADY_BOOKED",
+                    details={"piece_id": piece_id,
+                             "booking_id": piece.active_booking_id})
+            waybill = self._get(self.waybills, piece.waybill_id, "waybill")
+            dest_station_id = waybill.destination_station_id
+            if piece.station_id == dest_station_id:
+                raise StateError("货件已在运单目的站，无需订舱",
+                                 code="ALREADY_AT_DESTINATION",
+                                 details={"piece_id": piece_id,
+                                          "station_id": piece.station_id})
+            latest = self._require_minutes(latest_arrival, "latest_arrival")
+            if booking_id is not None and booking_id in self.bookings:
+                raise ValidationError(f"订舱编号已存在: {booking_id}",
+                                      code="BOOKING_ID_DUPLICATE")
+            self._booking_seq += 1
+            booking = Booking(
+                id=booking_id or new_id("bk"), piece_id=piece.id,
+                origin_station_id=piece.station_id,
+                dest_station_id=dest_station_id, latest_arrival=latest,
+                accept_seq=self._booking_seq, created_business_time=bt)
+            piece.active_booking_id = booking.id
+            self.bookings[booking.id] = booking
+            self._replan_booking(booking, piece)
+            if booking.status is BookingStatus.SCHEDULED:
+                self._record(
+                    EventType.BOOKING_CREATED, piece.id,
+                    station_id=piece.station_id,
+                    detail={"booking_id": booking.id, "latest_arrival": latest,
+                            "train_nos": [self._train_no(l.train_id)
+                                          for l in booking.planned_legs()]})
+            else:
+                self._record(
+                    EventType.BOOKING_PENDING, piece.id,
+                    station_id=piece.station_id,
+                    detail={"booking_id": booking.id, "latest_arrival": latest,
+                            "reason": "NO_FEASIBLE_ROUTE"})
+            return {"booking": self._booking_view(booking)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    @_persisted
+    def retry_booking(self, booking_id: str, op_no: Any,
+                      business_time: Any) -> dict[str, Any]:
+        """为待安排的同一订舱重试（保留原时限及受理顺序）。"""
+        content = {"action": "retry_booking", "booking_id": booking_id,
+                   "business_time": business_time}
+
+        def _do(bt: int) -> dict[str, Any]:
+            booking = self._get_booking(booking_id)
+            if booking.status is not BookingStatus.UNSCHEDULED:
+                raise StateError(
+                    f"订舱 {booking_id} 当前为 {booking.status.value}，"
+                    f"仅待安排的订舱可重试",
+                    code="BOOKING_NOT_PENDING",
+                    details={"booking_id": booking_id,
+                             "status": booking.status.value})
+            piece = self._get_piece(booking.piece_id)
+            self._replan_booking(booking, piece)
+            if booking.status is BookingStatus.SCHEDULED:
+                self._record(
+                    EventType.BOOKING_REBOOKED, piece.id,
+                    station_id=piece.station_id,
+                    detail={"booking_id": booking.id,
+                            "train_nos": [self._train_no(l.train_id)
+                                          for l in booking.planned_legs()],
+                            "trigger": "retry"})
+            return {"booking": self._booking_view(booking)}
+
+        return self._dispatch_write(op_no, business_time, content, _do)
+
+    # ---- 改签（内部） ----
+
+    def _train_no(self, train_id: str) -> Optional[str]:
+        train = self.trains.get(train_id)
+        return train.train_no if train is not None else None
+
+    def _train_occupancy(self) -> dict[str, int]:
+        """各车次当前占位数（PLANNED 占位 + BOARDED 实际在载）。"""
+        occ: dict[str, int] = {}
+        for booking in self.bookings.values():
+            for leg in booking.legs:
+                if leg.status in (LegStatus.PLANNED, LegStatus.BOARDED):
+                    occ[leg.train_id] = occ.get(leg.train_id, 0) + 1
+        return occ
+
+    def _booking_start(self, booking: Booking, piece: Piece
+                       ) -> tuple[Optional[str], int]:
+        """改订起点与可接续时刻：实际所在站，或在途车次的到站点。
+
+        在途货件按预计到达和当前营业时刻中的较晚值计算接续（+15 分钟）；
+        站内货件若系随车实际到达，至少 15 分钟后才能接续。
+        """
+        if piece.on_train_id is not None:
+            train = self.trains.get(piece.on_train_id)
+            if train is not None and train.status is TrainStatus.DEPARTED:
+                earliest = max(train.planned_arrival,
+                               self._business_time) + TRANSFER_MINUTES
+                return train.dest_station_id, earliest
+        earliest = self._business_time
+        if piece.station_available_at is not None:
+            earliest = max(earliest,
+                           piece.station_available_at + TRANSFER_MINUTES)
+        return piece.station_id, earliest
+
+    def _release_planned_legs(self, booking: Booking) -> None:
+        """释放全部未发车的占位（已发出的在途段不动）。"""
+        for leg in booking.legs:
+            if leg.status is LegStatus.PLANNED:
+                leg.status = LegStatus.RELEASED
+
+    def _replan_booking(self, booking: Booking, piece: Piece) -> None:
+        """为订舱重新规划余程：先释放未发车占位，再一次占齐余程。
+
+        无解时不留半条路线的占位，订舱置为待安排。
+        """
+        self._release_planned_legs(booking)
+        from_station_id, earliest = self._booking_start(booking, piece)
+        route = find_route(list(self.trains.values()), self._train_occupancy(),
+                           from_station_id, earliest,
+                           booking.dest_station_id, booking.latest_arrival)
+        kept = [l for l in booking.legs
+                if l.status in (LegStatus.DONE, LegStatus.BOARDED)]
+        if route is None or from_station_id is None:
+            booking.legs = kept
+            booking.status = BookingStatus.UNSCHEDULED
+            return
+        seq = max((l.seq for l in booking.legs), default=0)
+        new_legs: list[BookingLeg] = []
+        for train in route:
+            seq += 1
+            new_legs.append(BookingLeg(
+                seq=seq, train_id=train.id,
+                origin_station_id=train.origin_station_id,
+                dest_station_id=train.dest_station_id))
+        booking.legs = kept + new_legs
+        booking.status = BookingStatus.SCHEDULED
+
+    def _route_feasible(self, booking: Booking) -> bool:
+        """既有未走路线在当前营业时刻与车次状态下是否仍可执行。"""
+        piece = self.pieces.get(booking.piece_id)
+        if piece is None or piece.custody is Custody.DELIVERED:
+            return True  # 防御：已交付的订舱不再改签
+        planned = booking.planned_legs()
+        station_id, earliest = self._booking_start(booking, piece)
+        if not planned:
+            return station_id == booking.dest_station_id
+        for leg in planned:
+            train = self.trains.get(leg.train_id)
+            if train is None or train.status is not TrainStatus.SCHEDULED:
+                return False
+            if train.origin_station_id != station_id:
+                return False
+            if train.planned_departure < earliest:
+                return False
+            earliest = train.planned_arrival + TRANSFER_MINUTES
+            station_id = train.dest_station_id
+        if station_id != booking.dest_station_id:
+            return False
+        last = self.trains[planned[-1].train_id]
+        return last.planned_arrival <= booking.latest_arrival
+
+    def _revalidate_bookings(self) -> dict[str, Any]:
+        """营业时刻或车次状态变化后重验证所有未走路线并自动改签。
+
+        仍可执行的订舱保留原位置；受影响件先全部释放未发车占位，
+        再按原订舱受理顺序改订；无解则待安排，不留半条路线的占位。
+        """
+        summary: dict[str, Any] = {"released_booking_ids": [],
+                                   "rebooked_booking_ids": [],
+                                   "unscheduled_booking_ids": []}
+        affected = [b for b in sorted(self.bookings.values(),
+                                      key=lambda b: b.accept_seq)
+                    if b.status is BookingStatus.SCHEDULED
+                    and not self._route_feasible(b)]
+        if not affected:
+            return summary
+        for booking in affected:  # 先全部释放未发车占位
+            self._release_planned_legs(booking)
+            summary["released_booking_ids"].append(booking.id)
+        for booking in affected:  # 再按受理顺序改订
+            piece = self.pieces[booking.piece_id]
+            released_nos = [self._train_no(l.train_id) for l in booking.legs
+                            if l.status is LegStatus.RELEASED]
+            self._replan_booking(booking, piece)
+            if booking.status is BookingStatus.SCHEDULED:
+                summary["rebooked_booking_ids"].append(booking.id)
+                self._record(
+                    EventType.BOOKING_REBOOKED, piece.id,
+                    station_id=piece.station_id, car_id=piece.car_id,
+                    detail={"booking_id": booking.id,
+                            "released_train_nos": released_nos,
+                            "train_nos": [self._train_no(l.train_id)
+                                          for l in booking.planned_legs()],
+                            "trigger": "revalidate"})
+            else:
+                summary["unscheduled_booking_ids"].append(booking.id)
+                self._record(
+                    EventType.BOOKING_PENDING, piece.id,
+                    station_id=piece.station_id, car_id=piece.car_id,
+                    detail={"booking_id": booking.id,
+                            "released_train_nos": released_nos,
+                            "reason": "NO_FEASIBLE_ROUTE"})
+        return summary
+
+    # ---- 调度查询 ----
+
+    def _train_view(self, train: Train) -> dict[str, Any]:
+        occupied = self._train_occupancy().get(train.id, 0)
+        legs = []
+        for booking in self.bookings.values():
+            for leg in booking.legs:
+                if leg.train_id == train.id and leg.status in (
+                        LegStatus.PLANNED, LegStatus.BOARDED):
+                    legs.append({"booking_id": booking.id,
+                                 "piece_id": booking.piece_id,
+                                 "status": leg.status.value})
+        return {
+            "id": train.id,
+            "train_no": train.train_no,
+            "car_id": train.car_id,
+            "origin_station_id": train.origin_station_id,
+            "dest_station_id": train.dest_station_id,
+            "planned_departure": train.planned_departure,
+            "planned_arrival": train.planned_arrival,
+            "actual_departure": train.actual_departure,
+            "actual_arrival": train.actual_arrival,
+            "status": train.status.value,
+            "capacity": train.capacity,
+            "occupied": occupied,
+            "remaining": train.capacity - occupied,
+            # 实际发车清单：未发车为 None，发车后冻结（可为空列表）
+            "manifest": (list(train.manifest)
+                         if train.manifest is not None else None),
+            "legs": legs,
+        }
+
+    def _booking_view(self, booking: Booking) -> dict[str, Any]:
+        legs = []
+        for leg in sorted(booking.legs, key=lambda l: l.seq):
+            train = self.trains.get(leg.train_id)
+            legs.append({
+                "seq": leg.seq,
+                "train_id": leg.train_id,
+                "train_no": train.train_no if train else None,
+                "origin_station_id": leg.origin_station_id,
+                "dest_station_id": leg.dest_station_id,
+                "planned_departure": train.planned_departure if train else None,
+                "planned_arrival": train.planned_arrival if train else None,
+                "train_status": train.status.value if train else None,
+                "status": leg.status.value,
+            })
+        remaining = [l for l in legs
+                     if l["status"] in (LegStatus.PLANNED.value,
+                                        LegStatus.BOARDED.value)]
+        return {
+            "id": booking.id,
+            "piece_id": booking.piece_id,
+            "origin_station_id": booking.origin_station_id,
+            "dest_station_id": booking.dest_station_id,
+            "latest_arrival": booking.latest_arrival,
+            "accept_seq": booking.accept_seq,
+            "status": booking.status.value,
+            "created_business_time": booking.created_business_time,
+            "legs": legs,
+            "remaining_legs": remaining,
+        }
+
+    def _actual_position(self, piece: Piece) -> dict[str, Any]:
+        if piece.custody is Custody.AT_STATION:
+            return {"kind": "AT_STATION", "station_id": piece.station_id}
+        if piece.custody is Custody.ON_CAR:
+            if piece.on_train_id is not None:
+                train = self.trains.get(piece.on_train_id)
+                if train is not None and train.status is TrainStatus.DEPARTED:
+                    return {"kind": "IN_TRANSIT", "train_id": train.id,
+                            "train_no": train.train_no, "car_id": piece.car_id,
+                            "dest_station_id": train.dest_station_id}
+                if train is not None and train.status is TrainStatus.ARRIVED:
+                    return {"kind": "ON_CAR_AT_STATION",
+                            "station_id": train.dest_station_id,
+                            "car_id": piece.car_id, "train_id": train.id}
+            return {"kind": "ON_CAR", "car_id": piece.car_id}
+        return {"kind": "DELIVERED",
+                "station_id": piece.delivered_station_id}
+
+    def _waiting_reason(self, piece: Piece,
+                        booking: Optional[Booking]) -> Optional[dict[str, Any]]:
+        if piece.custody is Custody.DELIVERED or booking is None:
+            return None
+        if booking.status is BookingStatus.UNSCHEDULED:
+            return {"reason": "NO_FEASIBLE_ROUTE",
+                    "detail": "暂无可行路线，货件待安排；可补开车次后为同一订舱重试"}
+        if booking.status is BookingStatus.FULFILLED:
+            return {"reason": "AWAITING_DELIVERY",
+                    "detail": "已到目的站，留在车上等待原交付操作确认"}
+        if piece.on_train_id is not None:
+            train = self.trains.get(piece.on_train_id)
+            if train is not None and train.status is TrainStatus.DEPARTED:
+                return {"reason": "IN_TRANSIT", "train_no": train.train_no,
+                        "dest_station_id": train.dest_station_id}
+        nxt = booking.next_leg()
+        if nxt is not None:
+            train = self.trains.get(nxt.train_id)
+            return {"reason": "WAITING_TRAIN",
+                    "train_no": train.train_no if train else None,
+                    "planned_departure": (train.planned_departure
+                                          if train else None),
+                    "station_id": nxt.origin_station_id}
+        return None
+
+    def list_trains(self) -> dict[str, Any]:
+        """全部车次（含余量）。"""
+        with self._lock:
+            return {"business_time": self._business_time,
+                    "trains": [self._train_view(t)
+                               for t in self.trains.values()]}
+
+    def get_train_view(self, train_id: str) -> dict[str, Any]:
+        """单车次：余量、实际发车清单与占位明细。"""
+        with self._lock:
+            train = self._get_train(train_id)
+            return {"business_time": self._business_time,
+                    "train": self._train_view(train)}
+
+    def get_booking_view(self, booking_id: str) -> dict[str, Any]:
+        with self._lock:
+            return {"business_time": self._business_time,
+                    "booking": self._booking_view(self._get_booking(booking_id))}
+
+    def piece_dispatch_view(self, piece_id: str) -> dict[str, Any]:
+        """货件调度视图：实际位置、已走车次、余程及等待原因。"""
+        with self._lock:
+            piece = self._get_piece(piece_id)
+            booking = self.bookings.get(piece.active_booking_id or "")
+            booking_view = self._booking_view(booking) if booking else None
+            return {
+                "piece_id": piece.id,
+                "custody": piece.custody.value,
+                "business_time": self._business_time,
+                "actual_position": self._actual_position(piece),
+                "rides": [dict(r) for r in piece.train_rides],
+                "booking": booking_view,
+                "remaining_legs": (booking_view["remaining_legs"]
+                                   if booking_view else []),
+                "waiting": self._waiting_reason(piece, booking),
+            }
+
+    def dispatch_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "business_time": self._business_time,
+                "train_count": len(self.trains),
+                "booking_count": len(self.bookings),
+                "unscheduled_booking_ids": [
+                    b.id for b in self.bookings.values()
+                    if b.status is BookingStatus.UNSCHEDULED],
+            }
 
     # ------------------------------------------------------------ 内部工具
 

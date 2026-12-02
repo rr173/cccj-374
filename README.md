@@ -1,8 +1,9 @@
 # 编组交接服务（Train Consist Handover Service）
 
 途中坏车把若干**带封签的货件**分装给新车的交接管理服务，并在交付后由货运财务
-直接向**承运方**结算运费。纯 Python 标准库实现，无第三方依赖，提供 HTTP API、
-模拟回执/打款端、JSON 快照持久化与完整测试。
+直接向**承运方**结算运费；调度员可发布点到点车次、为站内待装货件订舱，
+遇停运或接续赶不上时自动改签。纯 Python 标准库实现，无第三方依赖，
+提供 HTTP API、模拟回执/打款端、JSON 快照持久化与完整测试。
 
 ## 领域模型与核心不变量
 
@@ -15,6 +16,9 @@
 | 承运方 Carrier | 运费结算对象，交付前登记在车辆上 |
 | 应付 Payable | 最终交付时按约定运费产生，**每件最多一笔** |
 | 结算批次 SettlementBatch | 一次按承运方发起的结算，冻结打款与抵扣明细 |
+| 车次 Train | 点到点车次：`SCHEDULED → DEPARTED → ARRIVED`，发车前可改点或取消（`CANCELLED`） |
+| 订舱 Booking | 一件货从受理站到运单目的站的全程占位计划（`SCHEDULED`/`UNSCHEDULED`/`FULFILLED`） |
+| 营业时刻 | 调度时钟，**整数分钟、单调不减**；每次调度写入都携带 |
 
 **责任链不变量：**
 
@@ -30,6 +34,33 @@
    （响应带 `"replayed": true"`）。持旧交接单报告**未被移走**的件仍受理；
    报告**已移走**的件返回 `409 CHAIN_OF_CUSTODY_CONFLICT`。
 6. 所有外部设备确认只走**模拟回执网关**（`MockReceiptGateway`），不发起真实外部调用。
+
+**调度订舱不变量：**
+
+1. 每次调度写入都带**操作编号** `op_no` 与**当前营业时刻** `business_time`
+   （整数分钟）：同号同内容重送返回原结果（`"replayed": true`），同号不同内容
+   返回 `409 DISPATCH_OP_CONFLICT`；新操作的营业时刻不得倒退
+   （`422 BUSINESS_TIME_REGRESS`）；无效操作不占用操作编号、不留部分状态。
+2. 订舱只受理**无未完结交接单的站内待装货件**，目的站取自运单；确认须一次
+   占住全程每段一个位置（容量以件计）。未来车次须尚未发车且计划出发不早于
+   当前营业时刻，换车至少留 **15 分钟**，到达时限**含等号**。
+3. 可行路线按**最早到达 → 段数最少 → 车次编号序列字典序**选择；无解时货件
+   保持待安排（`UNSCHEDULED`），补开车次后可为同一订舱重试，
+   **保留原时限及受理顺序**。
+4. 在车次公布的出发时刻提交**实际装走清单**（可为空）：清单只能含该站实际
+   待装、下一段已订该车次的货件；确认发车后清单**冻结**，装走件记在途，
+   未装件留站。车辆仍在途时不能确认该车再次发车。
+5. 到站报告实际到达时刻：中转件入站待装，**实际到达至少 15 分钟后才能接续**；
+   到目的站的货件**留在该车上等原交付操作确认**，即使实际已晚于订舱时限。
+   在途货件规划下一段时按**预计到达和当前营业时刻中的较晚值**计算接续；
+   最终交付资格须来自**实际到达**（在途提前交付返回 `409 PIECE_IN_TRANSIT`）。
+6. 营业时刻或车次状态变化使未走路线失效时：**仍可执行的订舱保留原位置**；
+   受影响件释放全部未发车占位，按原受理顺序从实际所在站或在途车次到站点
+   改订；改订须一次占齐余程，无解则待安排并显示实际位置，
+   **不留半条路线的占位**。已发出的车次、实际在途及到站记录继续有效。
+7. 订舱办理中的货件，普通交接单与旧设备补传**不能**把它移至其他车站或提前
+   交付（`409 PIECE_IN_BOOKING`）；已经受理的旧报告可照常重送（幂等回放）。
+   最终交付沿用现有载车、回执和运费规则；未参与订舱的货件仍照常办理。
 
 **财务结算不变量：**
 
@@ -57,9 +88,11 @@
 ## 持久化与重启恢复
 
 `run_server.py` 默认把每次成功写操作后的完整状态快照写入 `handover-data.json`
-（临时文件 + 原子替换）。进程重启后自动恢复，货运与结算状态均可继续查询和办理，
-包括**模拟打款端已确定结果、结算批次尚未入账**的中间态——恢复后对未决批次调用
-`POST /api/v1/settlement-batches/{id}/collect` 即可取得打款端原结果并收尾。
+（临时文件 + 原子替换）。进程重启后自动恢复，货运、结算与调度状态均可继续
+查询和办理，包括**模拟打款端已确定结果、结算批次尚未入账**的中间态——恢复后
+对未决批次调用 `POST /api/v1/settlement-batches/{id}/collect` 即可取得打款端
+原结果并收尾；也包括**当前营业时刻、车次（含冻结的实际发车清单）、订舱与
+调度操作编号幂等记录**——重启后可继续发车、到站、改签与交付。
 `--data-file ""` 可退回纯内存模式。
 
 ## 运行与测试
@@ -68,11 +101,14 @@
 # 启动 HTTP 服务（默认 127.0.0.1:8080，状态持久化到 handover-data.json）
 python3 -I run_server.py --port 8080 --data-file handover-data.json
 
-# 全量测试（62 个：责任链/财务领域规则 + HTTP 端到端 + 持久化恢复）
+# 全量测试（109 个：责任链/财务/调度领域规则 + HTTP 端到端 + 持久化恢复）
 python3 -I -m unittest discover -s tests -t .
 
 # 端到端冒烟脚本（同时是 API 用法示例，含完整财务结算流程）
 python3 -I smoke_test.py
+
+# 调度订舱端到端示例（发布车次 → 订舱 → 发车/到站 → 停运改签 → 交付）
+python3 -I dispatch_smoke.py
 ```
 
 > 所有写操作在同一把可重入锁内完成，可多线程并发调用；快照在锁内序列化。
@@ -135,6 +171,39 @@ HTTP 状态码：400 校验错误 / 401 缺司机身份 / 404 不存在 / 409 �
 | GET | `/pieces/{id}/trace` | 货件完整责任链事件流（追加写、不可变） |
 | GET | `/receipts` | 模拟回执留档 |
 
+### 调度订舱（前缀 `/api/v1/dispatch`）
+
+所有写操作都必须携带 `op_no`（操作编号，幂等）与 `business_time`
+（当前营业时刻，整数分钟、不得倒退）；写响应附带本次触发的自动改签结果
+（`rebooking`）与生效后的营业时刻。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/dispatch/trains` | 发布点到点车次 `{op_no, business_time, train_no, car_id, origin_station_id, dest_station_id, planned_departure, planned_arrival, capacity}` |
+| POST | `/dispatch/trains/{id}/reschedule` | 发车前改发到时间 `{op_no, business_time, planned_departure, planned_arrival}` |
+| POST | `/dispatch/trains/{id}/cancel` | 发车前取消（停运）`{op_no, business_time}` |
+| POST | `/dispatch/trains/{id}/depart` | 公布时刻提交实际装走清单并确认发车 `{op_no, business_time, piece_ids}`（可为空，确认后冻结） |
+| POST | `/dispatch/trains/{id}/arrive` | 报告实际到达时刻 `{op_no, business_time, actual_arrival}` |
+| POST | `/dispatch/bookings` | 订舱 `{op_no, business_time, piece_id, latest_arrival}`；目的站取自运单，无解保持待安排 |
+| POST | `/dispatch/bookings/{id}/retry` | 为待安排的同一订舱重试 `{op_no, business_time}`（保留原时限及受理顺序） |
+| GET | `/dispatch/trains` | 全部车次（含余量 occupied/remaining） |
+| GET | `/dispatch/trains/{id}` | 单车次：余量、实际发车清单 manifest、占位明细 |
+| GET | `/dispatch/bookings/{id}` | 订舱详情：状态、逐段路线、时限与受理顺序 |
+| GET | `/dispatch/pieces/{id}` | 货件调度视图：实际位置、已走车次、余程及等待原因 |
+| GET | `/dispatch/status` | 当前营业时刻与调度概览（含待安排订舱） |
+
+**调度典型流程**
+
+```text
+登记站点/车辆/运单/货件 →（既有交接流程卸到站内待装）
+  → 发布车次 → 订舱（占住全程每段一个位置；无解则待安排，补车后 retry）
+  → 公布时刻确认发车（实际装走清单，冻结）→ 报告实际到达
+  →（中转件入站待装，15 分钟后接续；目的站件留车上）
+  → 原交付操作确认（沿用载车/回执/运费规则）
+停运/改点/营业时刻推进 → 未走路线自动重验证：可执行的保留原位，
+受影响件按受理顺序改订，无解转待安排（可补车后再 retry）
+```
+
 ## 财务结算典型流程
 
 ```text
@@ -166,6 +235,15 @@ HTTP 状态码：400 校验错误 / 401 缺司机身份 / 404 不存在 / 409 �
 | 承运方已有未决打款批次 | `CARRIER_BATCH_PENDING` (409) |
 | 送达结果与打款端已确定结果矛盾 | `PAYMENT_RESULT_CONFLICT` (409) |
 | 打款端尚未确定结果就送达回调 | `PAYMENT_OUTCOME_UNKNOWN` (422) |
+| 调度操作编号换用于其它内容 | `DISPATCH_OP_CONFLICT` (409) |
+| 营业时刻倒退 / 计划出发早于营业时刻 | `BUSINESS_TIME_REGRESS` / `DEPARTURE_IN_PAST` (422) |
+| 未到公布出发时刻确认发车 | `TRAIN_NOT_DUE` (422) |
+| 已发车/取消车次再改点、取消或发车 | `TRAIN_NOT_SCHEDULED` (422) |
+| 车辆仍在途又确认该车发车 | `CAR_IN_TRANSIT` (409) |
+| 装走清单含未订该车次/不在站待装的件 | `PIECE_NOT_BOOKED_ON_TRAIN` / `PIECE_NOT_AT_STATION` (409) |
+| 订舱办理中的件被交接单移动 | `PIECE_IN_BOOKING` (409) |
+| 在途货件提前交付（未经实际到达） | `PIECE_IN_TRANSIT` (409) |
+| 对非待安排订舱重试 | `BOOKING_NOT_PENDING` (422) |
 
 ## 目录结构
 
@@ -173,18 +251,22 @@ HTTP 状态码：400 校验错误 / 401 缺司机身份 / 404 不存在 / 409 �
 handover/
   errors.py       # 业务错误与稳定错误码
   models.py       # 枚举与领域模型（货件/运单/交接单/责任事件）
+  dispatch.py     # 调度模型（车次/订舱/路段）与纯函数路线搜索
   receipts.py     # 模拟回执网关（无外部调用）
   finance.py      # 财务台账：承运方/应付/争议调减/结算批次与抵扣
   payments.py     # 模拟打款端：按批次编号确定结果，幂等不重复打款
   persistence.py  # JSON 快照持久化（原子写盘，重启恢复）
-  service.py      # 核心状态机：责任链规则 + 财务封装 + 持久化钩子
+  service.py      # 核心状态机：责任链 + 调度订舱/自动改签 + 财务封装 + 持久化钩子
   httpapi.py      # HTTP 薄适配层（标准库 ThreadingHTTPServer）
 tests/
-  test_service.py      # 责任链领域规则测试
-  test_finance.py      # 财务领域规则测试（计费/调减/抵扣/批次状态机）
-  test_http.py         # 交接 HTTP 端到端测试（真实 socket）
-  test_finance_http.py # 财务 HTTP 端到端测试
-  test_persistence.py  # 重启恢复测试（含打款端已定、未入账中间态）
-run_server.py      # 服务启动入口（--data-file 控制持久化）
-smoke_test.py      # 端到端冒烟脚本 / API 示例（含财务全流程）
+  test_service.py        # 责任链领域规则测试
+  test_finance.py        # 财务领域规则测试（计费/调减/抵扣/批次状态机）
+  test_dispatch.py       # 调度领域规则测试（车次/订舱/发改到/改签/幂等/恢复）
+  test_http.py           # 交接 HTTP 端到端测试（真实 socket）
+  test_finance_http.py   # 财务 HTTP 端到端测试
+  test_dispatch_http.py  # 调度 HTTP 端到端测试
+  test_persistence.py    # 重启恢复测试（含打款端已定、未入账中间态）
+run_server.py        # 服务启动入口（--data-file 控制持久化）
+smoke_test.py        # 端到端冒烟脚本 / API 示例（含财务全流程）
+dispatch_smoke.py    # 调度订舱端到端示例（含停运改签与重试）
 ```
