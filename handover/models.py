@@ -28,9 +28,11 @@ def now_ts() -> float:
 class Custody(str, Enum):
     """货件保管状态。"""
 
-    ON_CAR = "ON_CAR"            # 在某辆车上
-    AT_STATION = "AT_STATION"    # 已卸入某中转站，等待上新车
-    DELIVERED = "DELIVERED"      # 已在目的站完成最终交付（终态）
+    ON_CAR = "ON_CAR"                       # 在某辆车上
+    AT_STATION = "AT_STATION"               # 已卸入某中转站，等待上新车
+    DELIVERED = "DELIVERED"                 # 已在目的站完成最终交付（终态，未启用站端提货的运单）
+    AWAITING_PICKUP = "AWAITING_PICKUP"     # 承运方已交到目的站，入待领库存等提货人领取
+    PICKED_UP = "PICKED_UP"                 # 提货凭证已开、货件已交出（终态）
 
 
 class DocStatus(str, Enum):
@@ -64,6 +66,15 @@ class EventType(str, Enum):
     BOARDED_TRAIN = "BOARDED_TRAIN"              # 确认发车，货件装走在途
     ALIGHTED_TRAIN = "ALIGHTED_TRAIN"            # 中转站到站，入站待装
     ARRIVED_AT_DESTINATION = "ARRIVED_AT_DESTINATION"  # 到目的站，留车上等交付
+    # 目的站提货
+    PICKUP_ENABLED = "PICKUP_ENABLED"            # 运单启用站端提货，登记初始收货人
+    PICKUP_GRANTED = "PICKUP_GRANTED"            # 提货权转授（含初始登记）
+    GRANT_REVOKED = "GRANT_REVOKED"              # 一笔授权被撤回
+    GRANT_EXPIRED = "GRANT_EXPIRED"              # 授权到截止时刻自然失效
+    PIECE_PREPPED = "PIECE_PREPPED"              # 货件进入备货单
+    PICKUP_CONFIRMED = "PICKUP_CONFIRMED"        # 提货人确认本批要领的件
+    PIECE_HANDED = "PIECE_HANDED"                # 货件交出，开具逐件提货凭证
+    PIECE_RETURNED = "PIECE_RETURNED"            # 备货件被站员实际退回库内
 
 
 @dataclass
@@ -118,6 +129,11 @@ class Waybill:
     origin_station_id: str
     destination_station_id: str
     piece_ids: list[str] = field(default_factory=list)
+    # 办理该运单的货代（站端提货启用的身份依据）
+    forwarder_id: Optional[str] = None
+    # 是否启用目的站站端提货：首件承运交付前由货代启用
+    pickup_enabled: bool = False
+    pickup_enabled_at: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +142,9 @@ class Waybill:
             "origin_station_id": self.origin_station_id,
             "destination_station_id": self.destination_station_id,
             "piece_ids": list(self.piece_ids),
+            "forwarder_id": self.forwarder_id,
+            "pickup_enabled": self.pickup_enabled,
+            "pickup_enabled_at": self.pickup_enabled_at,
         }
 
     @classmethod
@@ -135,6 +154,9 @@ class Waybill:
             origin_station_id=data["origin_station_id"],
             destination_station_id=data["destination_station_id"],
             piece_ids=list(data.get("piece_ids", [])),
+            forwarder_id=data.get("forwarder_id"),
+            pickup_enabled=data.get("pickup_enabled", False),
+            pickup_enabled_at=data.get("pickup_enabled_at"),
         )
 
 
@@ -164,6 +186,15 @@ class Piece:
     station_available_at: Optional[int] = None
     # 已实际走完的车次（追加写）：train_id/train_no/发到站/实际发到时刻
     train_rides: list[dict[str, Any]] = field(default_factory=list)
+    # ---- 目的站提货 ----
+    # 当前提货权所依据的授权行（PickupGrant.id）；为 None 表示当前无人有权
+    active_grant_id: Optional[str] = None
+    # 当前所在未处理完的备货单（同一时刻至多一张）
+    active_prep_id: Optional[str] = None
+    # 承运交付回执编号（提货凭证须关联原承运交付回执）
+    delivery_receipt_no: Optional[str] = None
+    # 承运交付报告编号（提货凭证留档）
+    delivery_report_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +213,10 @@ class Piece:
             "on_train_id": self.on_train_id,
             "station_available_at": self.station_available_at,
             "train_rides": [dict(r) for r in self.train_rides],
+            "active_grant_id": self.active_grant_id,
+            "active_prep_id": self.active_prep_id,
+            "delivery_receipt_no": self.delivery_receipt_no,
+            "delivery_report_id": self.delivery_report_id,
         }
 
     @classmethod
@@ -199,6 +234,10 @@ class Piece:
             on_train_id=data.get("on_train_id"),
             station_available_at=data.get("station_available_at"),
             train_rides=[dict(r) for r in data.get("train_rides", [])],
+            active_grant_id=data.get("active_grant_id"),
+            active_prep_id=data.get("active_prep_id"),
+            delivery_receipt_no=data.get("delivery_receipt_no"),
+            delivery_report_id=data.get("delivery_report_id"),
         )
 
 

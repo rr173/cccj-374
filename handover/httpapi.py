@@ -54,6 +54,26 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
     def _driver_id(self) -> Optional[str]:
         return self.headers.get("X-Driver-Id")
 
+    def _actor_id(self, header: str, body: dict, field: str,
+                  code: str, label: str) -> str:
+        actor_id = self.headers.get(header) or body.get(field)
+        if not actor_id:
+            raise HandoverError(f"缺少{label}身份（{header} 头或 {field} 字段）",
+                                code=code, status=401)
+        return actor_id
+
+    def _forwarder_id(self, body: dict) -> str:
+        return self._actor_id("X-Forwarder-Id", body, "forwarder_id",
+                              "FORWARDER_REQUIRED", "货代")
+
+    def _consignee_id(self, body: dict) -> str:
+        return self._actor_id("X-Consignee-Id", body, "consignee_id",
+                              "CONSIGNEE_REQUIRED", "提货人")
+
+    def _staff_id(self, body: dict) -> str:
+        return self._actor_id("X-Staff-Id", body, "staff_id",
+                              "STAFF_REQUIRED", "站员")
+
     def _write_json(self, status: int, body: Any) -> None:
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -134,7 +154,8 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
             code=self._require(body, "code"),
             origin_station_id=self._require(body, "origin_station_id"),
             destination_station_id=self._require(body, "destination_station_id"),
-            waybill_id=body.get("id")).to_dict()
+            waybill_id=body.get("id"),
+            forwarder_id=body.get("forwarder_id")).to_dict()
 
     def h_create_piece(self, body: dict) -> Any:
         return 201, self.service.register_piece(
@@ -349,6 +370,150 @@ class HandoverHTTPHandler(BaseHTTPRequestHandler):
     def h_dispatch_status(self, body: dict) -> Any:
         return self.service.dispatch_status()
 
+    # --- 目的站提货 -------------------------------------------------------
+
+    @staticmethod
+    def _pickup_status(result: dict, created_status: int = 201):
+        return (200 if result.get("replayed") else created_status), result
+
+    def h_create_forwarder(self, body: dict) -> Any:
+        return 201, self.service.register_forwarder(
+            code=self._require(body, "code"), name=body.get("name"),
+            forwarder_id=body.get("id")).to_dict()
+
+    def h_create_consignee(self, body: dict) -> Any:
+        return 201, self.service.register_consignee(
+            code=self._require(body, "code"), name=body.get("name"),
+            consignee_id=body.get("id")).to_dict()
+
+    def h_create_staff(self, body: dict) -> Any:
+        return 201, self.service.register_station_staff(
+            code=self._require(body, "code"),
+            station_id=self._require(body, "station_id"),
+            name=body.get("name"), staff_id=body.get("id")).to_dict()
+
+    def h_enable_pickup(self, body: dict, waybill_id: str) -> Any:
+        forwarder_id = self._forwarder_id(body)
+        result = self.service.enable_pickup(
+            forwarder_id=forwarder_id, waybill_id=waybill_id,
+            assignments=self._require(body, "assignments"),
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result)
+
+    def h_delegate(self, body: dict) -> Any:
+        consignee_id = self._consignee_id(body)
+        result = self.service.delegate_pickup(
+            consignee_id=consignee_id,
+            piece_ids=self._require(body, "piece_ids"),
+            to_consignee_id=self._require(body, "to_consignee_id"),
+            deadline=self._require(body, "deadline"),
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result)
+
+    def h_revoke_grant(self, body: dict, auth_id: str) -> Any:
+        consignee_id = self._consignee_id(body)
+        result = self.service.revoke_grant(
+            consignee_id=consignee_id, auth_id=auth_id,
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result, created_status=200)
+
+    def h_create_prep_order(self, body: dict) -> Any:
+        staff_id = self._staff_id(body)
+        result = self.service.create_prep_order(
+            staff_id=staff_id,
+            consignee_id=self._require(body, "consignee_id"),
+            piece_ids=self._require(body, "piece_ids"),
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result)
+
+    def h_confirm_pickup(self, body: dict, order_id: str) -> Any:
+        consignee_id = self._consignee_id(body)
+        result = self.service.confirm_pickup(
+            consignee_id=consignee_id, order_id=order_id,
+            piece_ids=self._require(body, "piece_ids"),
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result)
+
+    def h_handover_pickup(self, body: dict, order_id: str) -> Any:
+        staff_id = self._staff_id(body)
+        result = self.service.handover_pickup(
+            staff_id=staff_id, order_id=order_id,
+            confirmation_id=self._require(body, "confirmation_id"),
+            op_no=self._require(body, "op_no"))
+        return self._pickup_status(result, created_status=200)
+
+    def h_return_pieces(self, body: dict, order_id: str) -> Any:
+        staff_id = self._staff_id(body)
+        result = self.service.return_prep_pieces(
+            staff_id=staff_id, order_id=order_id,
+            piece_ids=self._require(body, "piece_ids"),
+            op_no=self._require(body, "op_no"), reason=body.get("reason"))
+        return self._pickup_status(result, created_status=200)
+
+    def h_station_inventory(self, body: dict, station_id: str) -> Any:
+        # 站员身份核对：站员须归属该站点（GET 无请求体，身份只走请求头）
+        staff_id = self._staff_id({})
+        staff = self.service.pickup.require_staff(staff_id)
+        if staff.station_id != station_id:
+            raise HandoverError(
+                f"站员不属于站点 {station_id}",
+                code="STAFF_STATION_MISMATCH", status=409,
+                details={"staff_id": staff_id, "station_id": station_id})
+        return self.service.station_pickup_inventory(station_id)
+
+    def h_station_vouchers(self, body: dict, station_id: str) -> Any:
+        staff_id = self._staff_id({})
+        staff = self.service.pickup.require_staff(staff_id)
+        if staff.station_id != station_id:
+            raise HandoverError(
+                f"站员不属于站点 {station_id}",
+                code="STAFF_STATION_MISMATCH", status=409,
+                details={"staff_id": staff_id, "station_id": station_id})
+        return self.service.station_pickup_vouchers(station_id)
+
+    def h_consignee_pieces(self, body: dict, consignee_id: str) -> Any:
+        # 收货方只能查本人：路径身份须与请求头一致
+        requester = self._consignee_id({})
+        if requester != consignee_id:
+            raise HandoverError(
+                "收货方只能查询本人当前有权领取的件",
+                code="CONSIGNEE_FORBIDDEN", status=403,
+                details={"requester_id": requester,
+                         "requested_id": consignee_id})
+        return self.service.consignee_pickup_pieces(consignee_id)
+
+    def h_consignee_orders(self, body: dict, consignee_id: str) -> Any:
+        requester = self._consignee_id({})
+        if requester != consignee_id:
+            raise HandoverError(
+                "收货方只能查询本人的备货单",
+                code="CONSIGNEE_FORBIDDEN", status=403,
+                details={"requester_id": requester,
+                         "requested_id": consignee_id})
+        return self.service.consignee_prep_orders(consignee_id)
+
+    def h_consignee_vouchers(self, body: dict, consignee_id: str) -> Any:
+        requester = self._consignee_id({})
+        if requester != consignee_id:
+            raise HandoverError(
+                "收货方只能查询本人的签收凭证",
+                code="CONSIGNEE_FORBIDDEN", status=403,
+                details={"requester_id": requester,
+                         "requested_id": consignee_id})
+        return self.service.consignee_vouchers(consignee_id)
+
+    def h_get_prep_order(self, body: dict, order_id: str) -> Any:
+        return self.service.get_prep_order(order_id)
+
+    def h_get_voucher(self, body: dict, voucher_no: str) -> Any:
+        return self.service.get_pickup_voucher(voucher_no)
+
+    def h_piece_pickup_view(self, body: dict, piece_id: str) -> Any:
+        return self.service.piece_pickup_view(piece_id)
+
+    def h_pickup_server_time(self, body: dict) -> Any:
+        return self.service.pickup_server_time()
+
 
 def _build_routes(handler: type[HandoverHTTPHandler]) -> None:
     r = handler.routes
@@ -432,6 +597,42 @@ def _build_routes(handler: type[HandoverHTTPHandler]) -> None:
                     handler.h_dispatch_retry_booking))
     r.append(_Route("/api/v1/dispatch/pieces/{piece_id}", ["GET"],
                     handler.h_dispatch_piece_view))
+
+    # 目的站提货
+    r.append(_Route("/api/v1/forwarders", ["POST"], handler.h_create_forwarder))
+    r.append(_Route("/api/v1/consignees", ["POST"], handler.h_create_consignee))
+    r.append(_Route("/api/v1/station-staff", ["POST"], handler.h_create_staff))
+    r.append(_Route("/api/v1/pickup/server-time", ["GET"],
+                    handler.h_pickup_server_time))
+    r.append(_Route("/api/v1/waybills/{waybill_id}/pickup-enable", ["POST"],
+                    handler.h_enable_pickup))
+    r.append(_Route("/api/v1/pickup-grants", ["POST"], handler.h_delegate))
+    r.append(_Route("/api/v1/pickup-grants/{auth_id}/revoke", ["POST"],
+                    handler.h_revoke_grant))
+    r.append(_Route("/api/v1/prep-orders", ["POST"],
+                    handler.h_create_prep_order))
+    r.append(_Route("/api/v1/prep-orders/{order_id}", ["GET"],
+                    handler.h_get_prep_order))
+    r.append(_Route("/api/v1/prep-orders/{order_id}/confirm", ["POST"],
+                    handler.h_confirm_pickup))
+    r.append(_Route("/api/v1/prep-orders/{order_id}/handover", ["POST"],
+                    handler.h_handover_pickup))
+    r.append(_Route("/api/v1/prep-orders/{order_id}/return", ["POST"],
+                    handler.h_return_pieces))
+    r.append(_Route("/api/v1/stations/{station_id}/pickup-inventory", ["GET"],
+                    handler.h_station_inventory))
+    r.append(_Route("/api/v1/stations/{station_id}/pickup-vouchers", ["GET"],
+                    handler.h_station_vouchers))
+    r.append(_Route("/api/v1/consignees/{consignee_id}/pickup-pieces", ["GET"],
+                    handler.h_consignee_pieces))
+    r.append(_Route("/api/v1/consignees/{consignee_id}/prep-orders", ["GET"],
+                    handler.h_consignee_orders))
+    r.append(_Route("/api/v1/consignees/{consignee_id}/vouchers", ["GET"],
+                    handler.h_consignee_vouchers))
+    r.append(_Route("/api/v1/pickup-vouchers/{voucher_no}", ["GET"],
+                    handler.h_get_voucher))
+    r.append(_Route("/api/v1/pieces/{piece_id}/pickup", ["GET"],
+                    handler.h_piece_pickup_view))
 
 
 def create_server(host: str = "127.0.0.1", port: int = 0,

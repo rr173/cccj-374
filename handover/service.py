@@ -54,6 +54,7 @@ from .models import (
     now_ts,
 )
 from .persistence import JsonFileStore
+from .pickup import PickupLedger
 from .receipts import MockReceiptGateway
 
 
@@ -105,6 +106,11 @@ class HandoverService:
         self.receipts = MockReceiptGateway()
         # 货运财务台账（承运方/应付/调减/结算批次/模拟打款端）
         self.finance = FinanceLedger(clock=self._clock, currency=currency)
+        # 目的站提货台账（启用/授权链/备货单/提货凭证）
+        self.pickup = PickupLedger(
+            self.pieces, self.waybills, self.stations, clock=self._clock)
+        self.pickup.event_hook = self._pickup_event_hook
+        self.pickup.receipt_hook = self._pickup_receipt_hook
         if self._store is not None:
             snapshot = self._store.load()
             if snapshot is not None:
@@ -125,6 +131,21 @@ class HandoverService:
         )
         self.events.append(event)
         return event
+
+    def _pickup_event_hook(self, event_type: str, piece_id: str,
+                           detail: dict[str, Any]) -> None:
+        """提货台账事件桥接到统一责任链事件流。"""
+        try:
+            etype = EventType(event_type)
+        except ValueError:
+            etype = None
+        if etype is not None:
+            self._record(etype, piece_id, detail=detail)
+
+    def _pickup_receipt_hook(self, kind: str, reference: str,
+                             payload: dict[str, Any]):
+        """提货凭证通过模拟回执网关编号并留档。"""
+        return self.receipts.issue(kind, reference, payload)
 
     def _get(self, store: dict, key: str, kind: str) -> Any:
         obj = store.get(key)
@@ -194,6 +215,7 @@ class HandoverService:
             "dispatch_ops": self._dispatch_ops,
             "receipts": self.receipts.snapshot(),
             "finance": self.finance.snapshot(),
+            "pickup": self.pickup.snapshot(),
         }
 
     def _restore(self, data: dict[str, Any]) -> None:
@@ -219,6 +241,15 @@ class HandoverService:
         self._dispatch_ops = dict(data.get("dispatch_ops", {}))
         self.receipts.restore(data.get("receipts", {}))
         self.finance.restore(data.get("finance", {}))
+        # 提货台账与 pieces/waybills/stations 必须共享同一批对象；
+        # 上面的恢复重建了字典，这里重新绑定引用，并恢复注入时钟，
+        # 否则台账会停留在构造时的空字典上、或回落到系统时钟误判到期
+        self.pickup._pieces = self.pieces
+        self.pickup._waybills = self.waybills
+        self.pickup._station_store = self.stations
+        self.pickup._clock = self._clock
+        if "pickup" in data:
+            self.pickup.restore(data["pickup"])
 
     # ------------------------------------------------------------ 主数据登记
 
@@ -264,17 +295,21 @@ class HandoverService:
     @_persisted
     def register_waybill(self, code: str, origin_station_id: str,
                          destination_station_id: str,
-                         waybill_id: Optional[str] = None) -> Waybill:
+                         waybill_id: Optional[str] = None,
+                         forwarder_id: Optional[str] = None) -> Waybill:
         with self._lock:
             waybill_id = waybill_id or new_id("wb")
             self._get(self.stations, origin_station_id, "station")
             self._get(self.stations, destination_station_id, "station")
+            if forwarder_id is not None:
+                self.pickup.require_forwarder(forwarder_id)
             if any(w.code == code for w in self.waybills.values()):
                 raise ValidationError(f"运单号已存在: {code}", code="WAYBILL_CODE_DUPLICATE")
             waybill = Waybill(
                 id=waybill_id, code=code,
                 origin_station_id=origin_station_id,
                 destination_station_id=destination_station_id,
+                forwarder_id=forwarder_id,
             )
             self.waybills[waybill.id] = waybill
             return waybill
@@ -286,6 +321,12 @@ class HandoverService:
         with self._lock:
             waybill = self._get(self.waybills, waybill_id, "waybill")
             self._get(self.cars, car_id, "car")
+            if waybill.pickup_enabled:
+                # 启用站端提货时已一次性登记全部货件的初始收货人，不能再补登记
+                raise StateError(
+                    f"运单 {waybill.code} 已启用站端提货，不能再补登记货件",
+                    code="PICKUP_ALREADY_ENABLED",
+                    details={"waybill_id": waybill_id})
             if any(p.seal_no == seal_no and p.waybill_id == waybill_id
                    for p in self.pieces.values()):
                 raise ValidationError(
@@ -353,8 +394,9 @@ class HandoverService:
                         details={"piece_id": piece.id,
                                  "booking_id": piece.active_booking_id},
                     )
-                if piece.custody is Custody.DELIVERED:
-                    # 已在原车完成交付的件不能换挂
+                if piece.custody in (Custody.DELIVERED, Custody.AWAITING_PICKUP,
+                                     Custody.PICKED_UP):
+                    # 已完成承运交付的件（含待领/已提货）不能换挂
                     raise ConflictError(
                         f"货件 {piece.id} 已完成最终交付，不能换挂",
                         code="PIECE_ALREADY_DELIVERED",
@@ -587,8 +629,10 @@ class HandoverService:
             plan: list[tuple[str, str, Any]] = []
             for pid in piece_ids:
                 piece = self._get_piece(pid)
-                if piece.custody is Custody.DELIVERED:
-                    # 终态件的交付补传：同车幂等受理；其它报告方一律冲突
+                if piece.custody is Custody.DELIVERED \
+                        or piece.custody is Custody.PICKED_UP \
+                        or piece.custody is Custody.AWAITING_PICKUP:
+                    # 终态/待领件的交付补传：同车幂等受理；其它报告方一律冲突
                     if piece.car_id == driver.car_id:
                         plan.append(("idempotent", pid,
                                      self._idempotent_line(piece, "deliver", None)))
@@ -655,6 +699,43 @@ class HandoverService:
                     continue
                 piece = self._get_piece(pid)
                 destination_station_id = payload
+                waybill = self._get(self.waybills, piece.waybill_id, "waybill")
+                if waybill.pickup_enabled:
+                    # 启用站端提货：承运交付照常确认并计费，货件入目的站待领库存，
+                    # 由授权的提货人后续到站领取（不直接进入 DELIVERED 终态）
+                    receipt = self.receipts.issue(
+                        "DELIVER", pid, {"report_id": report_id,
+                                         "station_id": destination_station_id})
+                    piece.custody = Custody.AWAITING_PICKUP
+                    piece.delivered_station_id = destination_station_id
+                    piece.delivered_at = self._time()
+                    piece.car_id = None
+                    piece.station_id = destination_station_id
+                    piece.delivery_receipt_no = receipt.receipt_no
+                    piece.delivery_report_id = report_id
+                    piece.active_doc_id = None
+                    piece.on_train_id = None
+                    piece.station_available_at = None
+                    if piece.active_booking_id is not None:
+                        booking = self.bookings.get(piece.active_booking_id)
+                        if booking is not None \
+                                and booking.status is not BookingStatus.FULFILLED:
+                            booking.status = BookingStatus.FULFILLED
+                        piece.active_booking_id = None
+                    self._record(
+                        EventType.DELIVERED, pid, report_id=report_id,
+                        driver_id=driver.id,
+                        station_id=destination_station_id,
+                        detail={"receipt_no": receipt.receipt_no,
+                                "pickup_enabled": True},
+                    )
+                    if piece.agreed_freight is not None:
+                        charge_pids.append(pid)
+                    results.append({"piece_id": pid,
+                                    "status": Custody.AWAITING_PICKUP.value,
+                                    "receipt": receipt.to_dict(),
+                                    "awaiting_pickup": True})
+                    continue
                 piece.custody = Custody.DELIVERED
                 piece.delivered_station_id = destination_station_id
                 piece.delivered_at = self._time()
@@ -756,7 +837,11 @@ class HandoverService:
         with self._lock:
             waybill = self._get(self.waybills, waybill_id, "waybill")
             pieces = [self._get_piece(pid) for pid in waybill.piece_ids]
-            outstanding = [p for p in pieces if p.custody is not Custody.DELIVERED]
+            # 承运交付终态（DELIVERED）与提货流程终态（PICKED_UP）都算已办结；
+            # 已交到站待领（AWAITING_PICKUP）的件承运侧已不再欠交
+            settled_custodies = (Custody.DELIVERED, Custody.PICKED_UP,
+                                 Custody.AWAITING_PICKUP)
+            outstanding = [p for p in pieces if p.custody not in settled_custodies]
             return {
                 "waybill": waybill.to_dict(),
                 "total_pieces": len(pieces),
@@ -845,9 +930,10 @@ class HandoverService:
     def register_freight(self, piece_id: str, amount: Any) -> Piece:
         """交付前为货件登记约定运费（整数分，单一币种）。"""
         piece = self._get_piece(piece_id)
-        if piece.custody is Custody.DELIVERED:
+        if piece.custody in (Custody.DELIVERED, Custody.AWAITING_PICKUP,
+                             Custody.PICKED_UP):
             raise StateError(
-                f"货件 {piece_id} 已完成最终交付，应付已产生，不能再登记约定运费",
+                f"货件 {piece_id} 已完成承运交付，应付已产生，不能再登记约定运费",
                 code="PIECE_ALREADY_DELIVERED",
                 details={"piece_id": piece_id})
         piece.agreed_freight = require_positive_cents(amount)
@@ -1650,6 +1736,129 @@ class HandoverService:
                     b.id for b in self.bookings.values()
                     if b.status is BookingStatus.UNSCHEDULED],
             }
+
+    # ------------------------------------------------------------ 目的站提货
+    #
+    # 提货台账（PickupLedger）持有授权链、备货单、确认与凭证；本服务负责
+    # 加锁、持久化与身份核对。所有写操作带 op_no，按（身份作用域+身份+编号）
+    # 幂等：同号同内容重送回放原结果，同号改内容报 PICKUP_OP_CONFLICT。
+
+    # ---- 主数据 ----
+
+    @_persisted
+    def register_forwarder(self, code: str, name: Optional[str] = None,
+                           forwarder_id: Optional[str] = None):
+        with self._lock:
+            return self.pickup.register_forwarder(code, name, forwarder_id)
+
+    @_persisted
+    def register_consignee(self, code: str, name: Optional[str] = None,
+                           consignee_id: Optional[str] = None):
+        with self._lock:
+            return self.pickup.register_consignee(code, name, consignee_id)
+
+    @_persisted
+    def register_station_staff(self, code: str, station_id: str,
+                               name: Optional[str] = None,
+                               staff_id: Optional[str] = None):
+        with self._lock:
+            return self.pickup.register_staff(
+                code, station_id, name, staff_id)
+
+    # ---- 启用 / 授权 / 撤回 ----
+
+    @_persisted
+    def enable_pickup(self, forwarder_id: str, waybill_id: str,
+                      assignments: dict[str, str], op_no: Any) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.enable_waybill_pickup(
+                forwarder_id, waybill_id, assignments, op_no)
+
+    @_persisted
+    def delegate_pickup(self, consignee_id: str, piece_ids: list[str],
+                        to_consignee_id: str, deadline: Any,
+                        op_no: Any) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.delegate(
+                consignee_id, piece_ids, to_consignee_id, deadline, op_no)
+
+    @_persisted
+    def revoke_grant(self, consignee_id: str, auth_id: str,
+                     op_no: Any) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.revoke(consignee_id, auth_id, op_no)
+
+    # ---- 备货单 / 确认 / 交出 / 退库 ----
+
+    @_persisted
+    def create_prep_order(self, staff_id: str, consignee_id: str,
+                          piece_ids: list[str], op_no: Any,
+                          order_id: Optional[str] = None) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.create_prep_order(
+                staff_id, consignee_id, piece_ids, op_no, order_id)
+
+    @_persisted
+    def confirm_pickup(self, consignee_id: str, order_id: str,
+                       piece_ids: list[str], op_no: Any) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.confirm_pickup(
+                consignee_id, order_id, piece_ids, op_no)
+
+    @_persisted
+    def handover_pickup(self, staff_id: str, order_id: str,
+                        confirmation_id: str, op_no: Any) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.handover(
+                staff_id, order_id, confirmation_id, op_no)
+
+    @_persisted
+    def return_prep_pieces(self, staff_id: str, order_id: str,
+                           piece_ids: list[str], op_no: Any,
+                           reason: Optional[str] = None) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.return_pieces(
+                staff_id, order_id, piece_ids, op_no, reason)
+
+    # ---- 查询 ----
+
+    def station_pickup_inventory(self, station_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._get(self.stations, station_id, "station")
+            return self.pickup.station_inventory(station_id)
+
+    def consignee_pickup_pieces(self, consignee_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.consignee_pieces(consignee_id)
+
+    def consignee_prep_orders(self, consignee_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.consignee_orders(consignee_id)
+
+    def consignee_vouchers(self, consignee_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.consignee_vouchers(consignee_id)
+
+    def get_prep_order(self, order_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.get_order_view(order_id)
+
+    def get_pickup_voucher(self, voucher_no: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.get_voucher(voucher_no)
+
+    def station_pickup_vouchers(self, station_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._get(self.stations, station_id, "station")
+            return self.pickup.station_vouchers(station_id)
+
+    def piece_pickup_view(self, piece_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.piece_pickup_view(piece_id)
+
+    def pickup_server_time(self) -> dict[str, Any]:
+        with self._lock:
+            return self.pickup.server_time()
 
     # ------------------------------------------------------------ 内部工具
 
